@@ -1,0 +1,175 @@
+![config(testing)]
+namespace documentation_tests;
+
+// The examples in the library's documentation and README, compiled and
+// run, so a change that breaks one is caught here.
+
+import Semver::{ Prerelease, SemverError, Version, VersionReq };
+import std::collections::array::{ Array };
+import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+import std::fmt::display::{ Display };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, SemverError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// A failure unless `value` prints as `expected`.
+function expect_text<T>(value: &T, expected: Str) -> Result<(), TestError>
+where T: Display {
+    const written: String = f"{value}";
+    if (written.as_str() == expected) {
+        return Result::Ok(());
+    }
+    return Result::Err(TestError::failed(f"expected {expected}, found {written}".as_str()));
+}
+
+/// The versions in `text`, split at spaces.
+function versions(text: Str) -> Result<Array<Version>, TestError> {
+    mut out: Array<Version> = Array::new();
+    for (word in text.split_nonempty(" ")) {
+        out.push(check(Version::parse(word))?);
+    }
+    return Result::Ok(out);
+}
+
+// lib.cryo and README.md
+function resolve(wanted: Str, published: &Array<Version>) -> Result<Option<Version>, SemverError> {
+    return Result::Ok(VersionReq::parse(wanted)?.best_match(published.as_slice()));
+}
+
+// error.cryo
+function explain(text: Str) -> Option<String> {
+    return match (Version::parse(text)) {
+        Result::Ok(_) => { Option::None }
+        Result::Err(error) => { Option::Some(String::from(error)) }
+    };
+}
+
+// identifier.cryo
+function past_rc(text: Str) -> Result<boolean, SemverError> {
+    const pre: Prerelease = Prerelease::parse(text)?;
+    return Result::Ok(pre >= Prerelease::parse("rc")?);
+}
+
+// requirement.cryo
+function still_valid(locked: Str, wanted: Str) -> Result<boolean, SemverError> {
+    const requirement: VersionReq = VersionReq::parse(wanted)?;
+    return Result::Ok(requirement.matches(&Version::parse(locked)?));
+}
+
+// version.cryo
+function newer(a: Str, b: Str) -> Result<boolean, SemverError> {
+    return Result::Ok(Version::parse(a)? > Version::parse(b)?);
+}
+
+![test]
+function module_examples() -> Result<(), TestError> {
+    const published: Array<Version> = versions("1.0.0 1.2.0 1.3.0-rc.1 2.0.0")?;
+    expect_text(&check(resolve("^1", &published))?.unwrap(), "1.2.0")?;
+    expect_true(check(resolve("^3", &published))?.is_none(), "no 3.x")?;
+    expect_true(explain("1.2.3").is_none(), "a version")?;
+    expect_text(&explain("1.02.3").unwrap(), "the minor version at byte 2 has a leading zero")?;
+    expect_true(check(past_rc("rc.2"))?, "rc.2")?;
+    expect_true(check(past_rc("rc"))?, "rc")?;
+    expect_false(check(past_rc("beta.4"))?, "beta.4")?;
+    expect_true(check(still_valid("1.4.0", "^1.2"))?, "1.4.0 in ^1.2")?;
+    expect_false(check(still_valid("1.4.0-rc.1", "^1.2"))?, "no pre-release")?;
+    expect_true(check(newer("1.10.0", "1.9.0"))?, "1.10.0 is newer")?;
+    return expect_false(check(newer("1.0.0-rc.1", "1.0.0"))?, "a pre-release is older");
+}
+
+![test]
+function readme_versions() -> Result<(), TestError> {
+    const version: Version = check(Version::parse("1.4.0-rc.2+build.7"))?;
+    expect_equal(version.major, 1)?;
+    expect_text(&version.pre, "rc.2")?;
+    expect_text(&version.build, "build.7")?;
+    expect_true(version.is_prerelease(), "a pre-release")?;
+    expect_text(&version.release(), "1.4.0")?;
+    expect_text(&version, "1.4.0-rc.2+build.7")?;
+    expect_equal(check(Version::from_tag("v1.4.0"))?, Version::new(1, 4, 0))?;
+    const chain: Array<Version> = versions("1.0.0-alpha 1.0.0-alpha.1 1.0.0-alpha.beta 1.0.0-beta 1.0.0-beta.2 1.0.0-beta.11 1.0.0-rc.1 1.0.0 1.0.1 1.10.0 2.0.0")?;
+    mut index: i64 = 1;
+    while (index < chain.length()) {
+        expect_true(chain[index - 1] < chain[index], "in order")?;
+        index++;
+    }
+    // Versions can key a hash set; build metadata makes a different key.
+    mut seen: HashSet<Version> = HashSet::new();
+    seen.insert(check(Version::parse("1.0.0+a"))?);
+    seen.insert(check(Version::parse("1.0.0+a"))?);
+    seen.insert(check(Version::parse("1.0.0+b"))?);
+    expect_equal(seen.length(), 2)?;
+    expect_true(seen.contains(&check(Version::parse("1.0.0+b"))?), "found by value")?;
+    return expect_false(seen.contains(&check(Version::parse("1.0.0"))?), "no build is another key");
+}
+
+![test]
+function readme_requirements() -> Result<(), TestError> {
+    const requirement: VersionReq = check(VersionReq::parse(">=1.2, <1.5 || ^2.1"))?;
+    expect_true(requirement.matches(&check(Version::parse("1.4.9"))?), "1.4.9")?;
+    expect_false(requirement.matches(&check(Version::parse("2.0.0"))?), "2.0.0")?;
+    // The pre-release table.
+    const columns: Array<Version> = versions("1.3.0-rc.1 2.0.0-beta.3 2.0.0-rc.1 2.1.0-alpha")?;
+    const cases: Str = "^1.2=nnnn;<2.0.0=nnnn;>=2.0.0-beta.2=nyyn;^2.0.0-rc.1=nnyn";
+    for (row in cases.split(";")) {
+        const parts: Pair<Str, Str> = row.split_once_from_end("=").unwrap();
+        const parsed: VersionReq = check(VersionReq::parse(parts.first))?;
+        mut column: i64 = 0;
+        while (column < columns.length()) {
+            const wanted: boolean = parts.second.as_bytes()[column] == 121;
+            if (parsed.matches(&columns[column]) != wanted) {
+                return Result::Err(TestError::failed(f"{parts.first} and {columns[column]}".as_str()));
+            }
+            column++;
+        }
+    }
+    const below: VersionReq = check(VersionReq::parse("<2.0.0"))?;
+    expect_true(below.matches_including_prereleases(&check(Version::parse("2.0.0-rc.1"))?), "<2.0.0")?;
+    return Result::Ok(());
+}
+
+![test]
+function readme_choosing() -> Result<(), TestError> {
+    const published: Array<Version> = versions("1.1.0 1.2.0 1.2.5 1.9.0 2.0.0")?;
+    const requirement: VersionReq = check(VersionReq::parse("^1.2"))?;
+    expect_text(&requirement.best_match(published.as_slice()).unwrap(), "1.9.0")?;
+    return expect_text(&requirement.lowest_match(published.as_slice()).unwrap(), "1.2.0");
+}
+
+![test]
+function readme_bump_table() -> Result<(), TestError> {
+    const rows: Str = "1.4.2=2.0.0,1.5.0,1.4.3,1.4.3-rc.0;1.4.3-rc.0=2.0.0,1.5.0,1.4.3,1.4.3-rc.1;1.5.0-rc.1=2.0.0,1.5.0,1.5.0,1.5.0-rc.2;2.0.0-beta.2=2.0.0,2.0.0,2.0.0,2.0.0-rc.0";
+    for (row in rows.split(";")) {
+        const parts: Pair<Str, Str> = row.split_once("=").unwrap();
+        const version: Version = check(Version::parse(parts.first))?;
+        mut results: String = String::new();
+        const major: Version = check(version.bump_major())?;
+        const minor: Version = check(version.bump_minor())?;
+        const patch: Version = check(version.bump_patch())?;
+        const pre: Version = check(version.bump_prerelease("rc"))?;
+        results.append(f"{major},{minor},{patch},{pre}");
+        if (results.as_str() != parts.second) {
+            return Result::Err(TestError::failed(f"{parts.first}: {results}".as_str()));
+        }
+    }
+    expect_text(&check(check(Version::parse("1.4.3-beta.2"))?.bump_prerelease(""))?, "1.4.3-beta.3")?;
+    return Result::Ok(());
+}
+
+![test]
+function readme_normal_forms() -> Result<(), TestError> {
+    expect_text(&check(VersionReq::parse("1.2.3"))?, "^1.2.3")?;
+    expect_text(&check(VersionReq::parse(">= 1.2 <1.5"))?, ">=1.2, <1.5")?;
+    expect_text(&check(VersionReq::parse("1.x"))?, "1.*")?;
+    return expect_text(&check(VersionReq::parse("1.2 - 1.5"))?, ">=1.2, <=1.5");
+}

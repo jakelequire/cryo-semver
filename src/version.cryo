@@ -1,0 +1,435 @@
+///! A version: `Version`, parsed from SemVer 2.0.0 text, compared, and
+///! bumped.
+///!
+///! ```cryo
+///! import Semver::{ SemverError, Version };
+///! import std::collections::str::{ Str };
+///!
+///! function newer(a: Str, b: Str) -> Result<boolean, SemverError> {
+///!     return Result::Ok(Version::parse(a)? > Version::parse(b)?);
+///! }
+///! ```
+
+namespace Semver::version;
+
+import Semver::error::{ SemverError };
+import Semver::identifier::{ BuildMetadata, Prerelease, character_at, check_identifiers, identifiers_end, is_digit };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
+import std::core::hash::{ Hash, Hasher };
+import std::core::slice::{ Slice };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// The decimal number starting at byte `start` of `text`, and the offset
+/// just past it: the `part` named (`"major version"`, ...) for the errors.
+/// Refuses a missing number, a leading zero and a number above 2^64 - 1.
+internal function parse_number(text: Str, start: i64, base: i64, part: Str) -> Result<(u64, i64), SemverError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    if (start >= bytes.length()) {
+        return Result::Err(SemverError::UnexpectedEnd(String::from(f"the {part}")));
+    }
+    if (!is_digit(bytes[start])) {
+        return Result::Err(SemverError::UnexpectedCharacter(
+            character_at(text, start), base + start, String::from(f"the {part}")));
+    }
+    mut index: i64 = start;
+    mut value: u64 = 0;
+    while (index < bytes.length() && is_digit(bytes[index])) {
+        const digit: u64 = (bytes[index] - 48) as u64;
+        match (value.checked_multiply(10)) {
+            Option::Some(scaled) => {
+                match (scaled.checked_add(digit)) {
+                    Option::Some(sum) => { value = sum; }
+                    Option::None => {
+                        return Result::Err(SemverError::NumberTooLarge(String::from_str(part), base + start));
+                    }
+                }
+            }
+            Option::None => {
+                return Result::Err(SemverError::NumberTooLarge(String::from_str(part), base + start));
+            }
+        }
+        index++;
+    }
+    if (index - start > 1 && bytes[start] == 48) {
+        return Result::Err(SemverError::LeadingZero(String::from_str(part), base + start));
+    }
+    return Result::Ok((value, index));
+}
+
+/// Parse the pre-release and build metadata that may follow a version's
+/// numbers, starting at byte `start` of `text`: the two, and the offset
+/// just past them.
+internal function parse_labels(text: Str, start: i64, base: i64) -> Result<(Prerelease, BuildMetadata, i64), SemverError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    mut index: i64 = start;
+    mut pre: Prerelease = Prerelease::empty();
+    mut build: BuildMetadata = BuildMetadata::empty();
+    if (index < bytes.length() && bytes[index] == 45) {
+        const from: i64 = index + 1;
+        index = identifiers_end(text, from);
+        const written: Str = text.byte_substring(from, index);
+        check_identifiers(written, base + from, "pre-release", true)?;
+        pre = Prerelease::unchecked(written);
+    }
+    if (index < bytes.length() && bytes[index] == 43) {
+        const from: i64 = index + 1;
+        index = identifiers_end(text, from);
+        const written: Str = text.byte_substring(from, index);
+        check_identifiers(written, base + from, "build metadata", false)?;
+        build = BuildMetadata::unchecked(written);
+    }
+    return Result::Ok((pre, build, index));
+}
+
+/// The decimal number `digits`, one larger.
+internal function increment_decimal(digits: Str) -> String {
+    const bytes: &Slice<u8> = digits.as_bytes();
+    mut out: Array<u8> = Array::new();
+    out.append(bytes);
+    mut index: i64 = out.length() - 1;
+    while (index >= 0) {
+        if (out[index] == 57) {
+            out[index] = 48;
+            index--;
+        } else {
+            out[index] = out[index] + 1;
+            break;
+        }
+    }
+    mut text: String = String::new();
+    if (index < 0) {
+        text.push('1');
+    }
+    text.append(Str::from_utf8(out.as_slice()).unwrap());
+    return text;
+}
+
+/// Whether every byte of `text`, which is not empty, is a digit.
+internal function is_numeric(text: Str) -> boolean {
+    const bytes: &Slice<u8> = text.as_bytes();
+    if (bytes.length() == 0) { return false; }
+    mut index: i64 = 0;
+    while (index < bytes.length()) {
+        if (!is_digit(bytes[index])) { return false; }
+        index++;
+    }
+    return true;
+}
+
+/// A SemVer 2.0.0 version: `MAJOR.MINOR.PATCH`, an optional pre-release
+/// after `-`, and optional build metadata after `+`, as in
+/// `1.4.0-rc.2+build.7`.
+///
+/// Versions order by precedence, as SemVer 2.0.0 defines it: by major,
+/// minor and patch, then a pre-release below its release. Two versions
+/// that differ only in build metadata have the same precedence
+/// (`precedence` says `Equal`) but are not equal: `compare`, and so `<`,
+/// `>` and sorting, order them by their build metadata last, so that a
+/// list of versions always sorts one way.
+public type struct Version {
+    /// The major version: raised for a change that breaks.
+    public major: u64;
+    /// The minor version: raised for an addition.
+    public minor: u64;
+    /// The patch version: raised for a fix.
+    public patch: u64;
+    /// The pre-release, empty for a release.
+    public pre: Prerelease;
+    /// The build metadata, often empty.
+    public build: BuildMetadata;
+
+    /// The release `major.minor.patch`.
+    public static new(major: u64, minor: u64, patch: u64) -> Version {
+        return Version {
+            major: major,
+            minor: minor,
+            patch: patch,
+            pre: Prerelease::empty(),
+            build: BuildMetadata::empty()
+        };
+    }
+
+    /// Parse `text` as a SemVer 2.0.0 version. The whole text must be the
+    /// version: no spaces around it, no leading `v`, and all three numbers.
+    public static parse(text: Str) -> Result<Version, SemverError> {
+        return Version::parse_at(text, 0);
+    }
+
+    /// Parse a git tag that names a version, such as `v1.2.0`: the tag
+    /// with one leading `v` or `V` dropped, parsed as `parse` does.
+    public static from_tag(tag: Str) -> Result<Version, SemverError> {
+        if (tag.starts_with("v") || tag.starts_with("V")) {
+            return Version::parse_at(tag.byte_substring(1, tag.length()), 1);
+        }
+        return Version::parse_at(tag, 0);
+    }
+
+    /// Parse `text`, which starts at byte `base` of the text the caller
+    /// was given.
+    internal static parse_at(text: Str, base: i64) -> Result<Version, SemverError> {
+        if (text.is_empty()) {
+            return Result::Err(SemverError::Empty(String::from_str("version")));
+        }
+        const bytes: &Slice<u8> = text.as_bytes();
+        const major: (u64, i64) = parse_number(text, 0, base, "major version")?;
+        mut index: i64 = Version::expect_dot(text, major.1, base, "minor version")?;
+        const minor: (u64, i64) = parse_number(text, index, base, "minor version")?;
+        index = Version::expect_dot(text, minor.1, base, "patch version")?;
+        const patch: (u64, i64) = parse_number(text, index, base, "patch version")?;
+        const labels: (Prerelease, BuildMetadata, i64) = parse_labels(text, patch.1, base)?;
+        if (labels.2 < bytes.length()) {
+            return Result::Err(SemverError::UnexpectedCharacter(
+                character_at(text, labels.2), base + labels.2,
+                String::from_str("'-', '+' or the end of the version")));
+        }
+        return Result::Ok(Version {
+            major: major.0,
+            minor: minor.0,
+            patch: patch.0,
+            pre: labels.0.clone(),
+            build: labels.1.clone()
+        });
+    }
+
+    /// The offset past the `.` at byte `index` of `text`, or the error for
+    /// its absence before the `next` part.
+    internal static expect_dot(text: Str, index: i64, base: i64, next: Str) -> Result<i64, SemverError> {
+        const bytes: &Slice<u8> = text.as_bytes();
+        if (index >= bytes.length()) {
+            return Result::Err(SemverError::UnexpectedEnd(String::from(f"'.' and the {next}")));
+        }
+        if (bytes[index] != 46) {
+            return Result::Err(SemverError::UnexpectedCharacter(
+                character_at(text, index), base + index, String::from(f"'.' and the {next}")));
+        }
+        return Result::Ok(index + 1);
+    }
+
+    /// Whether this is a pre-release: whether it has one.
+    public is_prerelease(&this) -> boolean {
+        return !this.pre.is_empty();
+    }
+
+    /// This version with the pre-release `text` (without the `-`) in place
+    /// of its own; the empty text removes it.
+    public with_prerelease(&this, text: Str) -> Result<Version, SemverError> {
+        mut copy: Version = this.clone();
+        copy.pre = Prerelease::parse(text)?;
+        return Result::Ok(copy);
+    }
+
+    /// This version with the build metadata `text` (without the `+`) in
+    /// place of its own; the empty text removes it.
+    public with_build(&this, text: Str) -> Result<Version, SemverError> {
+        mut copy: Version = this.clone();
+        copy.build = BuildMetadata::parse(text)?;
+        return Result::Ok(copy);
+    }
+
+    /// This version's release: its numbers, without pre-release or build
+    /// metadata.
+    public release(&this) -> Version {
+        return Version::new(this.major, this.minor, this.patch);
+    }
+
+    /// How this version orders against `other` by precedence alone, with
+    /// build metadata ignored, as SemVer 2.0.0 defines it.
+    public precedence(&this, other: &Version) -> Ordering {
+        if (this.major != other.major) { return this.major.compare(&other.major); }
+        if (this.minor != other.minor) { return this.minor.compare(&other.minor); }
+        if (this.patch != other.patch) { return this.patch.compare(&other.patch); }
+        return this.pre.compare(&other.pre);
+    }
+
+    /// Whether this version and `other` have the same precedence: they
+    /// differ, if at all, only in build metadata.
+    public same_precedence(&this, other: &Version) -> boolean {
+        return match (this.precedence(other)) {
+            Ordering::Equal => { true }
+            _ => { false }
+        };
+    }
+
+    /// The next major version: `2.0.0` after `1.4.2` or `1.4.2-rc.1`. A
+    /// pre-release of a major version becomes that release: `2.0.0` after
+    /// `2.0.0-rc.1`. Build metadata is dropped.
+    public bump_major(&this) -> Result<Version, SemverError> {
+        if (this.minor == 0 && this.patch == 0 && this.is_prerelease()) {
+            return Result::Ok(this.release());
+        }
+        return match (this.major.checked_add(1)) {
+            Option::Some(major) => { Result::Ok(Version::new(major, 0, 0)) }
+            Option::None => { Result::Err(SemverError::InvalidBump(String::from_str("the major version is at its largest"))) }
+        };
+    }
+
+    /// The next minor version: `1.5.0` after `1.4.2` or `1.4.2-rc.1`. A
+    /// pre-release of a minor version becomes that release: `1.5.0` after
+    /// `1.5.0-rc.1`. Build metadata is dropped.
+    public bump_minor(&this) -> Result<Version, SemverError> {
+        if (this.patch == 0 && this.is_prerelease()) {
+            return Result::Ok(this.release());
+        }
+        return match (this.minor.checked_add(1)) {
+            Option::Some(minor) => { Result::Ok(Version::new(this.major, minor, 0)) }
+            Option::None => { Result::Err(SemverError::InvalidBump(String::from_str("the minor version is at its largest"))) }
+        };
+    }
+
+    /// The next patch version: `1.4.3` after `1.4.2`. A pre-release
+    /// becomes its release: `1.4.2` after `1.4.2-rc.1`. Build metadata is
+    /// dropped.
+    public bump_patch(&this) -> Result<Version, SemverError> {
+        if (this.is_prerelease()) {
+            return Result::Ok(this.release());
+        }
+        return match (this.patch.checked_add(1)) {
+            Option::Some(patch) => { Result::Ok(Version::new(this.major, this.minor, patch)) }
+            Option::None => { Result::Err(SemverError::InvalidBump(String::from_str("the patch version is at its largest"))) }
+        };
+    }
+
+    /// The next pre-release, labelled `label` (such as `"rc"`, or `""` for
+    /// none). Build metadata is dropped.
+    ///
+    /// - A release starts a pre-release of the next patch: `1.4.3-rc.0`
+    ///   after `1.4.2`, or `1.4.3-0` with no label.
+    /// - A pre-release with the same label counts up: `1.4.3-rc.1` after
+    ///   `1.4.3-rc.0`, and `1.4.3-rc.0` after `1.4.3-rc`.
+    /// - With no label, the last numeric identifier counts up, or `.0` is
+    ///   added: `1.4.3-beta.3` after `1.4.3-beta.2`.
+    /// - Another label starts over at `.0`: `1.4.3-rc.0` after
+    ///   `1.4.3-beta.2`.
+    ///
+    /// Fails when the label is not a valid pre-release, or when the result
+    /// would not order above this version (`alpha` after `beta`).
+    public bump_prerelease(&this, label: Str) -> Result<Version, SemverError> {
+        if (!label.is_empty()) {
+            check_identifiers(label, 0, "pre-release label", true)?;
+        }
+        mut next: Version = this.release();
+        mut text: String = String::new();
+        if (!this.is_prerelease()) {
+            match (this.patch.checked_add(1)) {
+                Option::Some(patch) => { next.patch = patch; }
+                Option::None => {
+                    return Result::Err(SemverError::InvalidBump(String::from_str("the patch version is at its largest")));
+                }
+            }
+            if (!label.is_empty()) {
+                text.append(label);
+                text.push('.');
+            }
+            text.push('0');
+            next.pre = Prerelease::unchecked(text.as_str());
+            return Result::Ok(next);
+        }
+        const current: Str = this.pre.as_str();
+        if (label.is_empty()) {
+            const dot: Option<i64> = current.find_last_byte(46);
+            const last_start: i64 = match (dot) {
+                Option::Some(at) => { at + 1 }
+                Option::None => { 0 }
+            };
+            const last: Str = current.byte_substring(last_start, current.length());
+            if (is_numeric(last)) {
+                text.append(current.byte_substring(0, last_start));
+                text.append(increment_decimal(last).as_str());
+            } else {
+                text.append(current);
+                text.append(".0");
+            }
+        } else {
+            text.append(label);
+            text.push('.');
+            mut counted: boolean = false;
+            if (current.length() > label.length() + 1 && current.starts_with(label)
+                    && current.as_bytes()[label.length()] == 46) {
+                const rest: Str = current.byte_substring(label.length() + 1, current.length());
+                if (is_numeric(rest)) {
+                    text.append(increment_decimal(rest).as_str());
+                    counted = true;
+                }
+            }
+            if (!counted) {
+                text.push('0');
+            }
+        }
+        next.pre = Prerelease::unchecked(text.as_str());
+        match (next.precedence(this)) {
+            Ordering::Greater => { return Result::Ok(next); }
+            _ => {
+                return Result::Err(SemverError::InvalidBump(
+                    String::from(f"the pre-release {next.pre} would not order above {this.pre}")));
+            }
+        }
+    }
+}
+
+implement trait Clone for struct Version {
+    clone(&this) -> Version {
+        return Version {
+            major: this.major,
+            minor: this.minor,
+            patch: this.patch,
+            pre: this.pre.clone(),
+            build: this.build.clone()
+        };
+    }
+}
+
+implement trait Eq for struct Version {
+    equals(&this, other: &Version) -> boolean {
+        return this.major == other.major
+            && this.minor == other.minor
+            && this.patch == other.patch
+            && this.pre == other.pre
+            && this.build == other.build;
+    }
+}
+
+implement trait Ord for struct Version {
+    compare(&this, other: &Version) -> Ordering {
+        const order: Ordering = this.precedence(other);
+        return match (order) {
+            Ordering::Equal => { this.build.compare(&other.build) }
+            _ => { order }
+        };
+    }
+}
+
+implement trait Hash for struct Version {
+    hash<H>(&this, hasher: mut &H) -> void
+where H: Hasher {
+        this.major.hash(hasher);
+        this.minor.hash(hasher);
+        this.patch.hash(hasher);
+        this.pre.hash(hasher);
+        this.build.hash(hasher);
+    }
+}
+
+implement trait Display for struct Version {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        mut text: String = f"{this.major}.{this.minor}.{this.patch}";
+        if (!this.pre.is_empty()) {
+            text.push('-');
+            text.append(this.pre.as_str());
+        }
+        if (!this.build.is_empty()) {
+            text.push('+');
+            text.append(this.build.as_str());
+        }
+        return f.write(text.as_str());
+    }
+}
+
+implement trait Debug for struct Version {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"Version({this})");
+    }
+}

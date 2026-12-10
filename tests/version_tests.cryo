@@ -1,0 +1,227 @@
+![config(testing)]
+namespace version_tests;
+
+// Versions: what parses and what does not, how they print, and how they
+// order.
+
+import Semver::{ BuildMetadata, Prerelease, SemverError, Version };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Display };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, SemverError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// A failure unless `value` prints as `expected`.
+function expect_text<T>(value: &T, expected: Str) -> Result<(), TestError>
+where T: Display {
+    const written: String = f"{value}";
+    if (written.as_str() == expected) {
+        return Result::Ok(());
+    }
+    return Result::Err(TestError::failed(f"expected {expected}, found {written}".as_str()));
+}
+
+/// The words of `text`, split at spaces.
+function words(text: Str) -> Array<Str> {
+    mut out: Array<Str> = Array::new();
+    for (word in text.split_nonempty(" ")) {
+        out.push(word);
+    }
+    return out;
+}
+
+/// The error parsing `text` fails with, or a test failure when it parses.
+function parse_error(text: Str) -> Result<SemverError, TestError> {
+    return match (Version::parse(text)) {
+        Result::Ok(version) => { Result::Err(TestError::failed(f"{text} parsed, as {version}".as_str())) }
+        Result::Err(error) => { Result::Ok(error) }
+    };
+}
+
+![test]
+function parses_the_three_numbers() -> Result<(), TestError> {
+    const version: Version = check(Version::parse("1.22.333"))?;
+    expect_equal(version.major, 1)?;
+    expect_equal(version.minor, 22)?;
+    expect_equal(version.patch, 333)?;
+    expect_false(version.is_prerelease(), "a release")?;
+    expect_true(version.build.is_empty(), "no build metadata")?;
+    return expect_equal(version, Version::new(1, 22, 333));
+}
+
+![test]
+function parses_prerelease_and_build() -> Result<(), TestError> {
+    const version: Version = check(Version::parse("1.0.0-alpha.1+build.5.sha-1f"))?;
+    expect_text(&version.pre, "alpha.1")?;
+    expect_text(&version.build, "build.5.sha-1f")?;
+    expect_true(version.is_prerelease(), "a pre-release")?;
+    expect_equal(version.pre.identifier_count(), 2)?;
+    expect_text(&version.pre.identifier(0).unwrap(), "alpha")?;
+    expect_text(&version.pre.identifier(1).unwrap(), "1")?;
+    return expect_true(version.pre.identifier(2).is_none(), "only two identifiers");
+}
+
+![test]
+function accepts_every_valid_form() -> Result<(), TestError> {
+    // The valid versions of the SemVer 2.0.0 test suite.
+    const valid: Array<Str> = words(
+        "0.0.4 1.2.3 10.20.30 1.1.2-prerelease+meta 1.1.2+meta 1.1.2+meta-valid 1.0.0-alpha 1.0.0-beta 1.0.0-alpha.beta 1.0.0-alpha.beta.1 1.0.0-alpha.1 1.0.0-alpha0.valid 1.0.0-alpha.0valid 1.0.0-alpha-a.b-c-somethinglong+build.1-aef.1-its-okay 1.0.0-rc.1+build.1 2.0.0-rc.1+build.123 1.2.3-beta 10.2.3-DEV-SNAPSHOT 1.2.3-SNAPSHOT-123 1.0.0 2.0.0 1.1.7 2.0.0+build.1848 2.0.1-alpha.1227 1.0.0-alpha+beta 1.2.3----RC-SNAPSHOT.12.9.1--.12+788 1.2.3----R-S.12.9.1--.12+meta 1.2.3----RC-SNAPSHOT.12.9.1--.12 1.0.0+0.build.1-rc.10000aaa-kk-0.1 18446744073709551615.18446744073709551615.18446744073709551615 1.0.0-0A.is.legal");
+    mut index: i64 = 0;
+    while (index < valid.length()) {
+        const text: Str = valid[index];
+        const version: Version = check(Version::parse(text))?;
+        // Every valid version prints back as written.
+        expect_equal(String::from(version).as_str(), text)?;
+        index++;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function refuses_every_invalid_form() -> Result<(), TestError> {
+    // The invalid versions of the SemVer 2.0.0 test suite, and a few more.
+    const invalid: Array<Str> = words(
+        "1 1.2 1.2.3-0123 1.2.3-0123.0123 1.1.2+.123 +invalid -invalid -invalid+invalid -invalid.01 alpha alpha.beta alpha.beta.1 alpha.1 alpha+beta alpha_beta alpha. alpha.. beta 1.0.0-alpha_beta -alpha. 1.0.0-alpha.. 1.0.0-alpha..1 1.0.0-alpha...1 1.0.0-alpha....1 1.0.0-alpha.....1 1.0.0-alpha......1 1.0.0-alpha.......1 01.1.1 1.01.1 1.1.01 1.2.3.DEV 1.2-SNAPSHOT 1.2.31.2.3----RC-SNAPSHOT.12.09.1--..12+788 1.2-RC-SNAPSHOT -1.0.3-gamma+b7718 +justmeta 9.8.7+meta+meta 9.8.7-whatever+meta+meta 99999999999999999999999.999999999999999999.99999999999999999 18446744073709551616.0.0 v1.2.3 1.2.3- 1.2.3+ 1.2.3-a. 1.2.3+a. 1.2.3x 1..3");
+    mut index: i64 = 0;
+    while (index < invalid.length()) {
+        const text: Str = invalid[index];
+        match (Version::parse(text)) {
+            Result::Ok(version) => {
+                return Result::Err(TestError::failed(f"{text} parsed, as {version}".as_str()));
+            }
+            Result::Err(_) => { }
+        }
+        index++;
+    }
+    expect_true(Version::parse(" 1.2.3").is_err(), "a leading space")?;
+    expect_true(Version::parse("1.2.3 ").is_err(), "a trailing space")?;
+    return expect_true(Version::parse("1.2.3-é").is_err(), "a letter outside ASCII");
+}
+
+![test]
+function errors_say_what_and_where() -> Result<(), TestError> {
+    expect_equal(parse_error("")?, SemverError::Empty(String::from_str("version")))?;
+    expect_equal(parse_error("1.02.3")?, SemverError::LeadingZero(String::from_str("minor version"), 2))?;
+    expect_equal(parse_error("1.2.99999999999999999999")?, SemverError::NumberTooLarge(String::from_str("patch version"), 4))?;
+    expect_equal(parse_error("1.2.3-a..b")?, SemverError::EmptyIdentifier(String::from_str("pre-release"), 8))?;
+    expect_equal(parse_error("1.2.3-01")?, SemverError::LeadingZero(String::from_str("pre-release"), 6))?;
+    expect_equal(parse_error("1.2")?, SemverError::UnexpectedEnd(String::from_str("'.' and the patch version")))?;
+    const unexpected: SemverError = parse_error("1.2.3_4")?;
+    expect_equal(unexpected.position().unwrap(), 5)?;
+    expect_true(unexpected.is_parse_error(), "a parse error")?;
+    expect_text(&unexpected,
+        "unexpected character '_' at byte 5, expected '-', '+' or the end of the version")?;
+    expect_equal(parse_error("1.2.3-a_b")?.position().unwrap(), 7)?;
+    return expect_true(parse_error("")?.position().is_none(), "no position for an empty version");
+}
+
+![test]
+function from_tag_drops_one_v() -> Result<(), TestError> {
+    expect_equal(check(Version::from_tag("v1.2.3"))?, Version::new(1, 2, 3))?;
+    expect_text(&check(Version::from_tag("V0.1.0-rc.1"))?.pre, "rc.1")?;
+    expect_equal(check(Version::from_tag("4.5.6"))?, Version::new(4, 5, 6))?;
+    expect_true(Version::from_tag("vv1.2.3").is_err(), "two v's")?;
+    // Positions count the `v`.
+    const error: SemverError = match (Version::from_tag("v1.02.3")) {
+        Result::Ok(_) => { return Result::Err(TestError::failed("v1.02.3 parsed")); }
+        Result::Err(error) => { error }
+    };
+    return expect_equal(error.position().unwrap(), 3);
+}
+
+![test]
+function orders_by_precedence() -> Result<(), TestError> {
+    // SemVer 2.0.0's own examples, in increasing order.
+    const chain: Array<Str> = words(
+        "1.0.0-alpha 1.0.0-alpha.1 1.0.0-alpha.beta 1.0.0-beta 1.0.0-beta.2 1.0.0-beta.11 1.0.0-rc.1 1.0.0 1.0.1 1.1.0 1.9.0 1.10.0 1.10.1 2.0.0-0 2.0.0-1 2.0.0-2 2.0.0-10 2.0.0-1a 2.0.0-a 2.0.0-a.0 2.0.0-a.1.0 2.0.0-b 2.0.0-b2 2.0.0 10.0.0 18446744073709551615.0.0");
+    mut index: i64 = 1;
+    while (index < chain.length()) {
+        const lower: Version = check(Version::parse(chain[index - 1]))?;
+        const higher: Version = check(Version::parse(chain[index]))?;
+        expect_true(lower < higher, f"{lower} < {higher}".as_str())?;
+        expect_true(higher > lower, f"{higher} > {lower}".as_str())?;
+        expect_false(lower == higher, f"{lower} != {higher}".as_str())?;
+        expect_true(lower.compare(&higher).is_less(), "compare says Less")?;
+        expect_true(higher.precedence(&lower).is_greater(), "precedence says Greater")?;
+        index++;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function numeric_identifiers_compare_by_value_at_any_size() -> Result<(), TestError> {
+    // Beyond 64 bits: a pre-release number has no limit.
+    const small: Version = check(Version::parse("1.0.0-rc.99999999999999999999999"))?;
+    const large: Version = check(Version::parse("1.0.0-rc.100000000000000000000000"))?;
+    return expect_true(small < large, "by value, not as text");
+}
+
+![test]
+function build_metadata_has_no_precedence() -> Result<(), TestError> {
+    const plain: Version = check(Version::parse("1.0.0"))?;
+    const a: Version = check(Version::parse("1.0.0+a"))?;
+    const b: Version = check(Version::parse("1.0.0+b"))?;
+    expect_true(a.same_precedence(&b), "same precedence")?;
+    expect_true(a.same_precedence(&plain), "same precedence as no build")?;
+    expect_false(a == b, "but not equal")?;
+    // Sorting still puts them in one order: no build first.
+    expect_true(plain < a, "no build first")?;
+    expect_true(a < b, "then by build metadata")?;
+    const numbered: Version = check(Version::parse("1.0.0+build.2"))?;
+    const later: Version = check(Version::parse("1.0.0+build.10"))?;
+    return expect_true(numbered < later, "numbers by value");
+}
+
+![test]
+function sorts_an_array() -> Result<(), TestError> {
+    const texts: Array<Str> = words("1.10.0 1.2.0 1.2.0-rc.1 0.9.9 1.2.0+b 2.0.0-alpha 1.2.0-beta");
+    mut versions: Array<Version> = Array::new();
+    mut index: i64 = 0;
+    while (index < texts.length()) {
+        versions.push(check(Version::parse(texts[index]))?);
+        index++;
+    }
+    versions.sort();
+    mut sorted: String = String::new();
+    index = 0;
+    while (index < versions.length()) {
+        if (index > 0) { sorted.push(' '); }
+        sorted.append(f"{versions[index]}");
+        index++;
+    }
+    return expect_text(&sorted, "0.9.9 1.2.0-beta 1.2.0-rc.1 1.2.0 1.2.0+b 1.10.0 2.0.0-alpha");
+}
+
+![test]
+function labels_parse_on_their_own() -> Result<(), TestError> {
+    expect_true(check(Prerelease::parse(""))?.is_empty(), "empty")?;
+    expect_true(check(Prerelease::parse("rc.1"))? < check(Prerelease::parse("rc.2"))?, "rc.1 < rc.2")?;
+    expect_true(check(Prerelease::parse("rc.1"))? < Prerelease::empty(), "below the release")?;
+    expect_true(Prerelease::parse("rc.01").is_err(), "leading zero")?;
+    expect_true(Prerelease::parse("rc..1").is_err(), "empty identifier")?;
+    expect_true(check(BuildMetadata::parse("001"))?.as_str() == "001", "build metadata may have leading zeros")?;
+    expect_true(BuildMetadata::parse("a+b").is_err(), "a plus sign")?;
+    expect_true(BuildMetadata::empty() < check(BuildMetadata::parse("0"))?, "empty build first")?;
+    return Result::Ok(());
+}
+
+![test]
+function changes_labels() -> Result<(), TestError> {
+    const version: Version = check(Version::parse("1.2.3+old"))?;
+    const pre: Version = check(version.with_prerelease("beta.1"))?;
+    expect_text(&pre, "1.2.3-beta.1+old")?;
+    const built: Version = check(pre.with_build("sha.0abc"))?;
+    expect_text(&built, "1.2.3-beta.1+sha.0abc")?;
+    expect_text(&check(built.with_build(""))?, "1.2.3-beta.1")?;
+    expect_equal(built.release(), Version::new(1, 2, 3))?;
+    return expect_true(version.with_prerelease("beta!").is_err(), "an invalid pre-release");
+}

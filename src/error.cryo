@@ -1,0 +1,162 @@
+///! What can go wrong: `SemverError`, the error every fallible call of this
+///! library returns.
+///!
+///! A parsing error records where in the text it was found, as a byte
+///! offset from the start, so a tool can point at it.
+///!
+///! ```cryo
+///! import Semver::{ SemverError, Version };
+///! import std::collections::str::{ Str };
+///! import std::collections::string::{ String };
+///!
+///! // A message for a manifest's `version` value that is not a version.
+///! function explain(text: Str) -> Option<String> {
+///!     return match (Version::parse(text)) {
+///!         Result::Ok(_) => { Option::None }
+///!         Result::Err(error) => { Option::Some(String::from(error)) }
+///!     };
+///! }
+///! ```
+
+namespace Semver::error;
+
+import std::collections::string::{ String };
+import std::core::error::{ Error };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// The error of every fallible call in this library.
+public type enum SemverError {
+    /// The text is empty, or only spaces: what was to be parsed (`"version"`
+    /// or `"requirement"`).
+    Empty(String);
+    /// The text ends where more was needed: what was expected.
+    UnexpectedEnd(String);
+    /// A character that does not belong where it is: the character, its
+    /// byte offset, and what was expected there.
+    UnexpectedCharacter(char, i64, String);
+    /// A number written with a leading zero, which SemVer forbids: which
+    /// part, and its byte offset.
+    LeadingZero(String, i64);
+    /// A number larger than a version can hold (above 2^64 - 1): which
+    /// part, and its byte offset.
+    NumberTooLarge(String, i64);
+    /// An empty identifier in a pre-release or build metadata, such as the
+    /// one between the dots of `1.0.0-alpha..1`: which part, and its byte
+    /// offset.
+    EmptyIdentifier(String, i64);
+    /// A wildcard where none can stand: why, and its byte offset.
+    InvalidWildcard(String, i64);
+    /// A version cannot be bumped: why.
+    InvalidBump(String);
+}
+
+implement enum SemverError {
+    /// The byte offset in the parsed text where the error was found, when
+    /// it is a parsing error that has one.
+    public position(&this) -> Option<i64> {
+        return match (this) {
+            SemverError::UnexpectedCharacter(_, position, _) => { Option::Some(position) }
+            SemverError::LeadingZero(_, position) => { Option::Some(position) }
+            SemverError::NumberTooLarge(_, position) => { Option::Some(position) }
+            SemverError::EmptyIdentifier(_, position) => { Option::Some(position) }
+            SemverError::InvalidWildcard(_, position) => { Option::Some(position) }
+            _ => { Option::None }
+        };
+    }
+
+    /// Whether the error came from parsing text, rather than from bumping a
+    /// version.
+    public is_parse_error(&this) -> boolean {
+        return match (this) {
+            SemverError::InvalidBump(_) => { false }
+            _ => { true }
+        };
+    }
+}
+
+implement trait Clone for enum SemverError {
+    clone(&this) -> SemverError {
+        return match (this) {
+            SemverError::Empty(what) => { SemverError::Empty(what.clone()) }
+            SemverError::UnexpectedEnd(expected) => { SemverError::UnexpectedEnd(expected.clone()) }
+            SemverError::UnexpectedCharacter(found, position, expected) => {
+                SemverError::UnexpectedCharacter(found, position, expected.clone())
+            }
+            SemverError::LeadingZero(part, position) => { SemverError::LeadingZero(part.clone(), position) }
+            SemverError::NumberTooLarge(part, position) => { SemverError::NumberTooLarge(part.clone(), position) }
+            SemverError::EmptyIdentifier(part, position) => { SemverError::EmptyIdentifier(part.clone(), position) }
+            SemverError::InvalidWildcard(reason, position) => { SemverError::InvalidWildcard(reason.clone(), position) }
+            SemverError::InvalidBump(reason) => { SemverError::InvalidBump(reason.clone()) }
+        };
+    }
+}
+
+implement trait Eq for enum SemverError {
+    equals(&this, other: &SemverError) -> boolean {
+        return match (this) {
+            SemverError::Empty(a) => {
+                match (other) { SemverError::Empty(b) => { a == b } _ => { false } }
+            }
+            SemverError::UnexpectedEnd(a) => {
+                match (other) { SemverError::UnexpectedEnd(b) => { a == b } _ => { false } }
+            }
+            SemverError::UnexpectedCharacter(a, at, expected) => {
+                match (other) {
+                    SemverError::UnexpectedCharacter(b, other_at, other_expected) => {
+                        a == b && at == other_at && expected == other_expected
+                    }
+                    _ => { false }
+                }
+            }
+            SemverError::LeadingZero(a, at) => {
+                match (other) { SemverError::LeadingZero(b, other_at) => { a == b && at == other_at } _ => { false } }
+            }
+            SemverError::NumberTooLarge(a, at) => {
+                match (other) { SemverError::NumberTooLarge(b, other_at) => { a == b && at == other_at } _ => { false } }
+            }
+            SemverError::EmptyIdentifier(a, at) => {
+                match (other) { SemverError::EmptyIdentifier(b, other_at) => { a == b && at == other_at } _ => { false } }
+            }
+            SemverError::InvalidWildcard(a, at) => {
+                match (other) { SemverError::InvalidWildcard(b, other_at) => { a == b && at == other_at } _ => { false } }
+            }
+            SemverError::InvalidBump(a) => {
+                match (other) { SemverError::InvalidBump(b) => { a == b } _ => { false } }
+            }
+        };
+    }
+}
+
+implement trait Display for enum SemverError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            SemverError::Empty(what) => { f.write(f"the {what} is empty") }
+            SemverError::UnexpectedEnd(expected) => { f.write(f"unexpected end of text, expected {expected}") }
+            SemverError::UnexpectedCharacter(found, position, expected) => {
+                f.write(f"unexpected character '{found}' at byte {position}, expected {expected}")
+            }
+            SemverError::LeadingZero(part, position) => {
+                f.write(f"the {part} at byte {position} has a leading zero")
+            }
+            SemverError::NumberTooLarge(part, position) => {
+                f.write(f"the {part} at byte {position} is too large")
+            }
+            SemverError::EmptyIdentifier(part, position) => {
+                f.write(f"empty identifier in the {part} at byte {position}")
+            }
+            SemverError::InvalidWildcard(reason, position) => {
+                f.write(f"invalid wildcard at byte {position}: {reason}")
+            }
+            SemverError::InvalidBump(reason) => { f.write(f"cannot bump the version: {reason}") }
+        };
+    }
+}
+
+implement trait Debug for enum SemverError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"SemverError({this})");
+    }
+}
+
+implement trait Error for enum SemverError { }

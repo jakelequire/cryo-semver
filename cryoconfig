@@ -1,0 +1,12 @@
+[project]
+project_name = "cryo-semver"
+output_dir = "build"
+
+[lib]
+name = "cryo-semver"
+source_dir = "src"
+version = "0.1.0"
+
+[compiler]
+
+[dependencies]

@@ -1,0 +1,386 @@
+///! The labels after a version's numbers: its pre-release (`Prerelease`,
+///! after `-`) and its build metadata (`BuildMetadata`, after `+`).
+///!
+///! Each is a run of identifiers separated by dots, every identifier made of
+///! ASCII letters, digits and hyphens. A pre-release's numeric identifiers
+///! carry no leading zeros; build metadata's may.
+///!
+///! ```cryo
+///! import Semver::{ Prerelease, SemverError };
+///! import std::collections::str::{ Str };
+///!
+///! // Whether the pre-release `text` comes after the release candidates
+///! // began: `rc`, `rc.1` and `rc.2` do, `beta.4` does not.
+///! function past_rc(text: Str) -> Result<boolean, SemverError> {
+///!     const pre: Prerelease = Prerelease::parse(text)?;
+///!     return Result::Ok(pre >= Prerelease::parse("rc")?);
+///! }
+///! ```
+
+namespace Semver::identifier;
+
+import Semver::error::{ SemverError };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
+import std::core::hash::{ Hash, Hasher };
+import std::core::slice::{ Slice };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// Whether `byte` is an ASCII digit.
+internal function is_digit(byte: u8) -> boolean {
+    return byte >= 48 && byte <= 57;
+}
+
+/// Whether `byte` may appear in an identifier: an ASCII letter, digit or
+/// hyphen.
+internal function is_identifier_byte(byte: u8) -> boolean {
+    return is_digit(byte) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45;
+}
+
+/// The character starting at byte `index` of `text`, for an error message.
+internal function character_at(text: Str, index: i64) -> char {
+    match (text.byte_substring(index, text.length()).chars().next()) {
+        Option::Some(found) => { return found; }
+        Option::None => { return '?'; }
+    }
+}
+
+/// Where the run of identifier bytes and dots that starts at `start` in
+/// `text` ends.
+internal function identifiers_end(text: Str, start: i64) -> i64 {
+    const bytes: &Slice<u8> = text.as_bytes();
+    mut index: i64 = start;
+    while (index < bytes.length() && (is_identifier_byte(bytes[index]) || bytes[index] == 46)) {
+        index++;
+    }
+    return index;
+}
+
+/// Check that `text` is a dot-separated run of non-empty identifiers, for
+/// the `part` named (`"pre-release"` or `"build metadata"`), refusing
+/// numeric identifiers with leading zeros when `strict_numbers` is set.
+/// `base` is the byte offset of `text` in the text being parsed, for the
+/// positions errors report.
+internal function check_identifiers(text: Str, base: i64, part: Str, strict_numbers: boolean) -> Result<(), SemverError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    const length: i64 = bytes.length();
+    if (length == 0) {
+        return Result::Err(SemverError::EmptyIdentifier(String::from_str(part), base));
+    }
+    mut start: i64 = 0;
+    loop {
+        mut index: i64 = start;
+        mut numeric: boolean = true;
+        while (index < length && bytes[index] != 46) {
+            if (!is_identifier_byte(bytes[index])) {
+                return Result::Err(SemverError::UnexpectedCharacter(
+                    character_at(text, index), base + index,
+                    String::from_str("a letter, digit, hyphen or dot")));
+            }
+            if (!is_digit(bytes[index])) {
+                numeric = false;
+            }
+            index++;
+        }
+        if (index == start) {
+            return Result::Err(SemverError::EmptyIdentifier(String::from_str(part), base + start));
+        }
+        if (strict_numbers && numeric && index - start > 1 && bytes[start] == 48) {
+            return Result::Err(SemverError::LeadingZero(String::from_str(part), base + start));
+        }
+        if (index == length) {
+            return Result::Ok(());
+        }
+        start = index + 1;
+        if (start == length) {
+            return Result::Err(SemverError::EmptyIdentifier(String::from_str(part), base + start));
+        }
+    }
+}
+
+/// The ordering of the identifiers `a` and `b` (whole, with no dots): two
+/// numeric identifiers by value, a numeric one below any other, and two
+/// others byte by byte in ASCII order.
+internal function compare_identifier(a: Str, b: Str) -> Ordering {
+    const left: &Slice<u8> = a.as_bytes();
+    const right: &Slice<u8> = b.as_bytes();
+    mut left_numeric: boolean = true;
+    mut index: i64 = 0;
+    while (index < left.length()) {
+        if (!is_digit(left[index])) { left_numeric = false; }
+        index++;
+    }
+    mut right_numeric: boolean = true;
+    index = 0;
+    while (index < right.length()) {
+        if (!is_digit(right[index])) { right_numeric = false; }
+        index++;
+    }
+    if (left_numeric && !right_numeric) { return Ordering::Less; }
+    if (!left_numeric && right_numeric) { return Ordering::Greater; }
+    if (left_numeric) {
+        // By value: past any leading zeros (build metadata may have them),
+        // a longer number is larger, and numbers of one length compare as
+        // text. Equal values order by how many zeros they carry.
+        mut left_start: i64 = 0;
+        while (left_start < left.length() - 1 && left[left_start] == 48) { left_start++; }
+        mut right_start: i64 = 0;
+        while (right_start < right.length() - 1 && right[right_start] == 48) { right_start++; }
+        const left_digits: i64 = left.length() - left_start;
+        const right_digits: i64 = right.length() - right_start;
+        if (left_digits != right_digits) {
+            return left_digits < right_digits ? Ordering::Less : Ordering::Greater;
+        }
+        index = 0;
+        while (index < left_digits) {
+            const x: u8 = left[left_start + index];
+            const y: u8 = right[right_start + index];
+            if (x != y) {
+                return x < y ? Ordering::Less : Ordering::Greater;
+            }
+            index++;
+        }
+        return left.length().compare(&right.length());
+    }
+    index = 0;
+    while (index < left.length() && index < right.length()) {
+        if (left[index] != right[index]) {
+            return left[index] < right[index] ? Ordering::Less : Ordering::Greater;
+        }
+        index++;
+    }
+    return left.length().compare(&right.length());
+}
+
+/// The ordering of two non-empty dot-separated runs of identifiers, an
+/// identifier at a time; when one run is a prefix of the other, the
+/// shorter orders first.
+internal function compare_identifiers(a: Str, b: Str) -> Ordering {
+    mut left: Str = a;
+    mut right: Str = b;
+    loop {
+        const left_end: i64 = match (left.find_byte(46)) {
+            Option::Some(dot) => { dot }
+            Option::None => { left.length() }
+        };
+        const right_end: i64 = match (right.find_byte(46)) {
+            Option::Some(dot) => { dot }
+            Option::None => { right.length() }
+        };
+        const order: Ordering = compare_identifier(left.byte_substring(0, left_end), right.byte_substring(0, right_end));
+        match (order) {
+            Ordering::Equal => { }
+            _ => { return order; }
+        }
+        const left_done: boolean = left_end == left.length();
+        const right_done: boolean = right_end == right.length();
+        if (left_done && right_done) { return Ordering::Equal; }
+        if (left_done) { return Ordering::Less; }
+        if (right_done) { return Ordering::Greater; }
+        left = left.byte_substring(left_end + 1, left.length());
+        right = right.byte_substring(right_end + 1, right.length());
+    }
+}
+
+/// A version's pre-release: the identifiers after `-` in `1.0.0-rc.1`, or
+/// none, for a release.
+///
+/// Pre-releases order as SemVer 2.0.0 says: identifier by identifier,
+/// numbers by value and below words, words in ASCII order, and a shorter
+/// run below a longer one it begins. The empty pre-release, a release's,
+/// orders above every other: `1.0.0-rc.1` comes before `1.0.0`.
+public type struct Prerelease {
+    private text: String;
+
+    /// No pre-release: the one a release has.
+    public static empty() -> Prerelease {
+        return Prerelease { text: String::new() };
+    }
+
+    /// Parse `text`, the part of a version after `-`, without the `-`.
+    /// The empty text is the empty pre-release.
+    public static parse(text: Str) -> Result<Prerelease, SemverError> {
+        if (text.is_empty()) {
+            return Result::Ok(Prerelease::empty());
+        }
+        check_identifiers(text, 0, "pre-release", true)?;
+        return Result::Ok(Prerelease { text: String::from_str(text) });
+    }
+
+    /// A pre-release from text already checked.
+    internal static unchecked(text: Str) -> Prerelease {
+        return Prerelease { text: String::from_str(text) };
+    }
+
+    /// The pre-release as written, without the `-`; empty for a release.
+    public as_str(&this) -> Str {
+        return this.text.as_str();
+    }
+
+    /// Whether there is no pre-release.
+    public is_empty(&this) -> boolean {
+        return this.text.length() == 0;
+    }
+
+    /// How many identifiers it has: 2 for `rc.1`, 0 when empty.
+    public identifier_count(&this) -> i64 {
+        if (this.is_empty()) { return 0; }
+        mut count: i64 = 1;
+        const bytes: &Slice<u8> = this.text.as_bytes();
+        mut index: i64 = 0;
+        while (index < bytes.length()) {
+            if (bytes[index] == 46) { count++; }
+            index++;
+        }
+        return count;
+    }
+
+    /// The identifier at `index`, counted from 0, or `None` past the last.
+    public identifier(&this, index: i64) -> Option<Str> {
+        if (this.is_empty() || index < 0) { return Option::None; }
+        mut rest: Str = this.text.as_str();
+        mut at: i64 = 0;
+        loop {
+            const end: i64 = match (rest.find_byte(46)) {
+                Option::Some(dot) => { dot }
+                Option::None => { rest.length() }
+            };
+            if (at == index) {
+                return Option::Some(rest.byte_substring(0, end));
+            }
+            if (end == rest.length()) {
+                return Option::None;
+            }
+            rest = rest.byte_substring(end + 1, rest.length());
+            at++;
+        }
+    }
+}
+
+implement trait Clone for struct Prerelease {
+    clone(&this) -> Prerelease {
+        return Prerelease { text: this.text.clone() };
+    }
+}
+
+implement trait Eq for struct Prerelease {
+    equals(&this, other: &Prerelease) -> boolean {
+        return this.text.as_str() == other.text.as_str();
+    }
+}
+
+implement trait Ord for struct Prerelease {
+    compare(&this, other: &Prerelease) -> Ordering {
+        const mine: boolean = this.is_empty();
+        const theirs: boolean = other.is_empty();
+        if (mine && theirs) { return Ordering::Equal; }
+        if (mine) { return Ordering::Greater; }
+        if (theirs) { return Ordering::Less; }
+        return compare_identifiers(this.text.as_str(), other.text.as_str());
+    }
+}
+
+implement trait Hash for struct Prerelease {
+    hash<H>(&this, hasher: mut &H) -> void
+where H: Hasher {
+        this.text.as_str().hash(hasher);
+    }
+}
+
+implement trait Display for struct Prerelease {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(this.text.as_str());
+    }
+}
+
+implement trait Debug for struct Prerelease {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"Prerelease({this.text})");
+    }
+}
+
+/// A version's build metadata: the identifiers after `+` in
+/// `1.0.0+20240501.sha.5114f85`, or none.
+///
+/// SemVer gives build metadata no part in precedence: `1.0.0+a` and
+/// `1.0.0+b` are the same release. Build metadata still orders, so that
+/// versions differing only in it sort the same way every time: the empty
+/// one first, then identifier by identifier as for a pre-release.
+public type struct BuildMetadata {
+    private text: String;
+
+    /// No build metadata.
+    public static empty() -> BuildMetadata {
+        return BuildMetadata { text: String::new() };
+    }
+
+    /// Parse `text`, the part of a version after `+`, without the `+`.
+    /// The empty text is the empty build metadata.
+    public static parse(text: Str) -> Result<BuildMetadata, SemverError> {
+        if (text.is_empty()) {
+            return Result::Ok(BuildMetadata::empty());
+        }
+        check_identifiers(text, 0, "build metadata", false)?;
+        return Result::Ok(BuildMetadata { text: String::from_str(text) });
+    }
+
+    /// Build metadata from text already checked.
+    internal static unchecked(text: Str) -> BuildMetadata {
+        return BuildMetadata { text: String::from_str(text) };
+    }
+
+    /// The build metadata as written, without the `+`; empty when there is
+    /// none.
+    public as_str(&this) -> Str {
+        return this.text.as_str();
+    }
+
+    /// Whether there is no build metadata.
+    public is_empty(&this) -> boolean {
+        return this.text.length() == 0;
+    }
+}
+
+implement trait Clone for struct BuildMetadata {
+    clone(&this) -> BuildMetadata {
+        return BuildMetadata { text: this.text.clone() };
+    }
+}
+
+implement trait Eq for struct BuildMetadata {
+    equals(&this, other: &BuildMetadata) -> boolean {
+        return this.text.as_str() == other.text.as_str();
+    }
+}
+
+implement trait Ord for struct BuildMetadata {
+    compare(&this, other: &BuildMetadata) -> Ordering {
+        const mine: boolean = this.is_empty();
+        const theirs: boolean = other.is_empty();
+        if (mine && theirs) { return Ordering::Equal; }
+        if (mine) { return Ordering::Less; }
+        if (theirs) { return Ordering::Greater; }
+        return compare_identifiers(this.text.as_str(), other.text.as_str());
+    }
+}
+
+implement trait Hash for struct BuildMetadata {
+    hash<H>(&this, hasher: mut &H) -> void
+where H: Hasher {
+        this.text.as_str().hash(hasher);
+    }
+}
+
+implement trait Display for struct BuildMetadata {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(this.text.as_str());
+    }
+}
+
+implement trait Debug for struct BuildMetadata {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"BuildMetadata({this.text})");
+    }
+}

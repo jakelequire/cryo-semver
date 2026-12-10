@@ -1,0 +1,277 @@
+![config(testing)]
+namespace requirement_tests;
+
+// Requirements: which versions each form accepts, what does not parse,
+// and how they print.
+
+import Semver::{ Comparator, Op, SemverError, Version, VersionReq };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Display };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, SemverError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// A failure unless `value` prints as `expected`.
+function expect_text<T>(value: &T, expected: Str) -> Result<(), TestError>
+where T: Display {
+    const written: String = f"{value}";
+    if (written.as_str() == expected) {
+        return Result::Ok(());
+    }
+    return Result::Err(TestError::failed(f"expected {expected}, found {written}".as_str()));
+}
+
+/// The words of `text`, split at spaces.
+function words(text: Str) -> Array<Str> {
+    mut out: Array<Str> = Array::new();
+    for (word in text.split_nonempty(" ")) {
+        out.push(word);
+    }
+    return out;
+}
+
+/// A failure unless `requirement` accepts every version in `accepted` and
+/// none in `refused` (each a list split at spaces).
+function expect_matches(requirement: Str, accepted: Str, refused: Str) -> Result<(), TestError> {
+    const parsed: VersionReq = check(VersionReq::parse(requirement))?;
+    const yes: Array<Str> = words(accepted);
+    mut index: i64 = 0;
+    while (index < yes.length()) {
+        const version: Version = check(Version::parse(yes[index]))?;
+        if (!parsed.matches(&version)) {
+            return Result::Err(TestError::failed(f"{requirement} should accept {version}".as_str()));
+        }
+        index++;
+    }
+    const no: Array<Str> = words(refused);
+    index = 0;
+    while (index < no.length()) {
+        const version: Version = check(Version::parse(no[index]))?;
+        if (parsed.matches(&version)) {
+            return Result::Err(TestError::failed(f"{requirement} should refuse {version}".as_str()));
+        }
+        index++;
+    }
+    return Result::Ok(());
+}
+
+/// A failure unless every requirement in `texts` (separated by `;`) fails
+/// to parse.
+function expect_invalid(texts: Str) -> Result<(), TestError> {
+    for (text in texts.split(";")) {
+        match (VersionReq::parse(text)) {
+            Result::Ok(parsed) => {
+                return Result::Err(TestError::failed(f"'{text}' parsed, as {parsed}".as_str()));
+            }
+            Result::Err(_) => { }
+        }
+    }
+    return Result::Ok(());
+}
+
+/// A failure unless `text` parses and prints as `expected`, and that
+/// printed form parses back to the same requirement.
+function expect_normalized(text: Str, expected: Str) -> Result<(), TestError> {
+    const parsed: VersionReq = check(VersionReq::parse(text))?;
+    expect_text(&parsed, expected)?;
+    const again: VersionReq = check(VersionReq::parse(expected))?;
+    return expect_true(again == parsed, f"{expected} parses back to the same requirement".as_str());
+}
+
+![test]
+function caret_and_bare_versions() -> Result<(), TestError> {
+    expect_matches("1.0.0", "1.0.0 1.0.1 1.1.0 1.99.99", "0.9.0 0.1.0 0.0.1 2.0.0 1.0.0-pre 1.0.1-pre")?;
+    expect_matches("^1.2.3", "1.2.3 1.2.4 1.8.1", "1.2.2 1.1.9 2.0.0 1.2.4-pre")?;
+    expect_matches("^0.2.3", "0.2.3 0.2.9", "0.2.2 0.3.0 1.0.0")?;
+    expect_matches("^0.0.3", "0.0.3", "0.0.2 0.0.4 0.1.3")?;
+    expect_matches("^1.2", "1.2.0 1.9.9", "1.1.9 2.0.0")?;
+    expect_matches("^0.2", "0.2.0 0.2.9", "0.1.9 0.3.0")?;
+    expect_matches("^0.0", "0.0.0 0.0.9", "0.1.0 1.0.0")?;
+    expect_matches("^1", "1.0.0 1.9.9", "0.9.9 2.0.0")?;
+    expect_matches("^0", "0.0.1 0.9.9", "1.0.0")?;
+    return expect_matches("0.1", "0.1.0 0.1.7", "0.2.0 0.0.9");
+}
+
+![test]
+function tilde() -> Result<(), TestError> {
+    expect_matches("~1.2.3", "1.2.3 1.2.9", "1.2.2 1.3.0 2.0.0")?;
+    expect_matches("~1.2", "1.2.0 1.2.9", "1.1.9 1.3.0")?;
+    expect_matches("~1", "1.0.0 1.9.0", "0.9.0 2.0.0")?;
+    return expect_matches("~0.0.3", "0.0.3 0.0.9", "0.0.2 0.1.0");
+}
+
+![test]
+function comparisons() -> Result<(), TestError> {
+    expect_matches("=1.2.3", "1.2.3 1.2.3+build.1", "1.2.4 1.2.2 1.2.3-pre")?;
+    expect_matches("=1.2", "1.2.0 1.2.7", "1.3.0 1.1.9")?;
+    expect_matches("=1", "1.0.0 1.9.9", "2.0.0")?;
+    expect_matches(">1.2.3", "1.2.4 2.0.0", "1.2.3 1.0.0")?;
+    expect_matches(">1.2", "1.3.0 2.0.0", "1.2.9 1.2.0")?;
+    expect_matches(">1", "2.0.0", "1.9.9")?;
+    expect_matches(">=1.2.3", "1.2.3 1.3.0 9.0.0", "1.2.2")?;
+    expect_matches(">=1.2", "1.2.0", "1.1.9")?;
+    expect_matches("<1.2.3", "1.2.2 0.1.0", "1.2.3 1.3.0")?;
+    expect_matches("<1.2", "1.1.9", "1.2.0")?;
+    expect_matches("<1", "0.9.9", "1.0.0")?;
+    expect_matches("<=1.2.3", "1.2.3 1.2.2", "1.2.4")?;
+    expect_matches("<=1.2", "1.2.9", "1.3.0")?;
+    return expect_matches("<=1", "1.9.9", "2.0.0");
+}
+
+![test]
+function wildcards() -> Result<(), TestError> {
+    expect_matches("*", "0.0.0 1.0.0 99.0.0", "1.0.0-alpha")?;
+    expect_matches("x", "0.1.0 3.0.0", "")?;
+    expect_matches("1.*", "1.0.0 1.9.9", "0.9.0 2.0.0")?;
+    expect_matches("1.x", "1.0.0 1.9.9", "0.9.0 2.0.0")?;
+    expect_matches("1.X", "1.0.0", "2.0.0")?;
+    expect_matches("1.*.*", "1.0.0 1.9.9", "2.0.0")?;
+    expect_matches("1.2.*", "1.2.0 1.2.9", "1.3.0 1.1.0")?;
+    expect_matches("1.2.x", "1.2.0", "1.3.0")?;
+    expect_matches(">=1.x", "1.0.0 5.0.0", "0.9.0")?;
+    expect_matches(">=*", "0.0.0 5.0.0", "")?;
+    return expect_matches("^1.x", "1.0.0 1.9.0", "2.0.0");
+}
+
+![test]
+function combined_comparators() -> Result<(), TestError> {
+    expect_matches(">=1.2, <1.5", "1.2.0 1.4.9", "1.1.9 1.5.0")?;
+    expect_matches(">=1.2 <1.5", "1.2.0 1.4.9", "1.1.9 1.5.0")?;
+    expect_matches("  >= 1.2 ,  < 1.5  ", "1.2.0 1.4.9", "1.1.9 1.5.0")?;
+    expect_matches(">=1.2,<1.5", "1.3.0", "1.5.0")?;
+    expect_matches(">=1.2\t<1.5", "1.3.0", "1.5.0")?;
+    return expect_matches(">1.0.0 <1.0.1", "", "1.0.0 1.0.1");
+}
+
+![test]
+function ranges_and_alternatives() -> Result<(), TestError> {
+    expect_matches("1.2.3 - 2.3.4", "1.2.3 2.0.0 2.3.4", "1.2.2 2.3.5")?;
+    expect_matches("1.2 - 2.3", "1.2.0 2.3.9", "1.1.9 2.4.0")?;
+    expect_matches("1 - 2", "1.0.0 2.9.9", "3.0.0")?;
+    expect_matches("* - 2", "0.0.1 2.9.9", "3.0.0")?;
+    expect_matches("1.2.3 - 2.3.4, <2", "1.9.0", "2.0.0")?;
+    expect_matches("1.x || >=2.5.0", "1.0.0 1.5.0 2.5.0 3.0.0", "2.4.0 0.9.0")?;
+    expect_matches("<1 || >=3 <4 || =2.1.7", "0.5.0 3.2.1 2.1.7", "1.0.0 2.1.8 4.0.0")?;
+    return expect_matches("^0.1||^0.3", "0.1.5 0.3.0", "0.2.0");
+}
+
+![test]
+function prereleases_only_when_named() -> Result<(), TestError> {
+    expect_matches(">=1.0.0-beta.2", "1.0.0-beta.2 1.0.0-beta.10 1.0.0-rc.1 1.0.0 1.5.0", "1.0.0-beta.1 1.0.0-alpha 1.1.0-alpha")?;
+    expect_matches("^1.0.0-alpha", "1.0.0-alpha 1.0.0-beta 1.0.0 1.5.0", "1.0.1-alpha 2.0.0-alpha 2.0.0")?;
+    expect_matches("~1.2.3-beta", "1.2.3-beta 1.2.3-beta.2 1.2.3 1.2.4", "1.2.3-alpha 1.2.4-beta 1.3.0")?;
+    expect_matches("=1.2.3-rc.1", "1.2.3-rc.1", "1.2.3-rc.2 1.2.3")?;
+    expect_matches("<2.0.0", "1.9.9", "2.0.0-alpha 1.5.0-rc.1")?;
+    expect_matches(">1.2.3-alpha.3", "1.2.3-alpha.7 1.2.3 3.4.5", "3.4.5-alpha.9 1.2.3-alpha.3")?;
+    expect_matches(">=1.0.0-0 <1.0.1", "1.0.0-0 1.0.0-a 1.0.0", "1.0.1-0")?;
+    // Each alternative decides for itself.
+    return expect_matches("^2 || >=1.0.0-rc.1 <1.1", "1.0.0-rc.2 2.1.0", "2.1.0-rc.1");
+}
+
+![test]
+function matching_with_prereleases() -> Result<(), TestError> {
+    const below_two: VersionReq = check(VersionReq::parse("<2.0.0"))?;
+    const alpha: Version = check(Version::parse("2.0.0-alpha"))?;
+    expect_false(below_two.matches(&alpha), "kept out by default")?;
+    expect_true(below_two.matches_including_prereleases(&alpha), "below 2.0.0 by ordering")?;
+    const caret: VersionReq = check(VersionReq::parse("^1.2"))?;
+    expect_true(caret.matches_including_prereleases(&check(Version::parse("1.5.0-rc.1"))?), "inside")?;
+    // A number left out stands for every version that begins with the
+    // ones written, pre-releases included; a written 0 does not.
+    expect_true(caret.matches_including_prereleases(&check(Version::parse("1.2.0-rc.1"))?), "begins with 1.2")?;
+    const full: VersionReq = check(VersionReq::parse("^1.2.0"))?;
+    expect_false(full.matches_including_prereleases(&check(Version::parse("1.2.0-rc.1"))?), "below 1.2.0")?;
+    expect_false(caret.matches_including_prereleases(&check(Version::parse("2.0.0-rc.1"))?), "begins with 2")?;
+    const tilde: VersionReq = check(VersionReq::parse("1.2.x"))?;
+    expect_true(tilde.matches_including_prereleases(&check(Version::parse("1.2.5-beta"))?), "1.2.x")?;
+    expect_false(tilde.matches_including_prereleases(&check(Version::parse("1.3.0-beta"))?), "not 1.3")?;
+    const any: VersionReq = VersionReq::any();
+    expect_true(any.matches_including_prereleases(&alpha), "any")?;
+    return expect_false(any.matches(&alpha), "not by default");
+}
+
+![test]
+function build_metadata_is_ignored() -> Result<(), TestError> {
+    expect_matches("=1.2.3+build.9", "1.2.3 1.2.3+other", "1.2.4")?;
+    return expect_matches(">=1.2.3-rc.1+x", "1.2.3-rc.1 1.2.3", "1.2.3-beta");
+}
+
+![test]
+function refuses_malformed_requirements() -> Result<(), TestError> {
+    expect_invalid(" ;>;>=;>=1.2,;>=1.2, ,<2;1.2.3 -;1.2.3 - ;1.*.3;1.x.3;*.1;>*;<*;1.2-beta;1.2+build")?;
+    expect_invalid("1 ||;|| 1;1 | 2;1 |||| 2;abc;1.2.3.4;01.2;1.02;^01;1.2.3x;1.2.3-;1.2.3-01;=>1;~>1.2")?;
+    expect_invalid("1.2.3 -2;1.2.3- 2;,1;1,,2;v1.2.3;1.2.3 - 2.0 - 3;>= ;99999999999999999999")?;
+    return Result::Ok(());
+}
+
+![test]
+function errors_say_what_and_where() -> Result<(), TestError> {
+    const empty: SemverError = match (VersionReq::parse("   ")) {
+        Result::Ok(_) => { return Result::Err(TestError::failed("spaces parsed")); }
+        Result::Err(error) => { error }
+    };
+    expect_equal(empty, SemverError::Empty(String::from_str("requirement")))?;
+    const wildcard: SemverError = match (VersionReq::parse(">=1, 1.*.3")) {
+        Result::Ok(_) => { return Result::Err(TestError::failed("1.*.3 parsed")); }
+        Result::Err(error) => { error }
+    };
+    expect_equal(wildcard, SemverError::InvalidWildcard(String::from_str("a number cannot follow a wildcard"), 9))?;
+    const junk: SemverError = match (VersionReq::parse("^1.2 @")) {
+        Result::Ok(_) => { return Result::Err(TestError::failed("@ parsed")); }
+        Result::Err(error) => { error }
+    };
+    return expect_equal(junk.position().unwrap(), 5);
+}
+
+![test]
+function prints_a_normal_form() -> Result<(), TestError> {
+    expect_normalized("1.2.3", "^1.2.3")?;
+    expect_normalized("^1.2", "^1.2")?;
+    expect_normalized(">= 1.2   <1.5", ">=1.2, <1.5")?;
+    expect_normalized("1.x || 2.3.X", "1.* || 2.3.*")?;
+    expect_normalized("*", "*")?;
+    expect_normalized("x.x.x", "*")?;
+    expect_normalized("1.2.3 - 2", ">=1.2.3, <=2")?;
+    expect_normalized("=1.2.3+build", "=1.2.3")?;
+    expect_normalized("~1.2.3-beta.1", "~1.2.3-beta.1")?;
+    return expect_normalized("  <1||>=3 <4 ", "<1 || >=3, <4");
+}
+
+![test]
+function exposes_its_comparators() -> Result<(), TestError> {
+    const parsed: VersionReq = check(VersionReq::parse(">=1.2.0-rc.1, <2 || ~3.1"))?;
+    expect_equal(parsed.alternatives().length(), 2)?;
+    const first: &Array<Comparator> = parsed.alternatives()[0].comparators();
+    expect_equal(first.length(), 2)?;
+    expect_true(first[0].op == Op::GreaterEq, "first op")?;
+    expect_equal(first[0].major, 1)?;
+    expect_equal(first[0].minor.unwrap(), 2)?;
+    expect_text(&first[0].pre, "rc.1")?;
+    expect_true(first[1].op == Op::Less, "second op")?;
+    expect_true(first[1].minor.is_none(), "minor left out")?;
+    const second: &Array<Comparator> = parsed.alternatives()[1].comparators();
+    expect_true(second[0].op == Op::Tilde, "tilde")?;
+    expect_true(second[0].patch.is_none(), "patch left out")?;
+    expect_false(parsed.is_any(), "not any")?;
+    expect_true(check(VersionReq::parse("^1 || *"))?.is_any(), "has a wildcard alternative")?;
+    return expect_true(VersionReq::any().is_any(), "any");
+}
+
+![test]
+function exact_requirement() -> Result<(), TestError> {
+    const version: Version = check(Version::parse("1.4.0-rc.2+sha.1"))?;
+    const exact: VersionReq = VersionReq::exact(&version);
+    expect_text(&exact, "=1.4.0-rc.2")?;
+    expect_true(exact.matches(&version), "itself")?;
+    expect_true(exact.matches(&check(Version::parse("1.4.0-rc.2"))?), "without build")?;
+    return expect_false(exact.matches(&check(Version::parse("1.4.0"))?), "not the release");
+}

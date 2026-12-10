@@ -1,0 +1,719 @@
+///! Version requirements: `VersionReq`, the versions a dependency accepts,
+///! made of `ComparatorSet`s of `Comparator`s.
+///!
+///! ```cryo
+///! import Semver::{ SemverError, Version, VersionReq };
+///! import std::collections::str::{ Str };
+///!
+///! // Whether the version a lockfile recorded still meets the manifest's
+///! // requirement, pre-releases included only when the requirement names
+///! // one.
+///! function still_valid(locked: Str, wanted: Str) -> Result<boolean, SemverError> {
+///!     const requirement: VersionReq = VersionReq::parse(wanted)?;
+///!     return Result::Ok(requirement.matches(&Version::parse(locked)?));
+///! }
+///! ```
+
+namespace Semver::requirement;
+
+import Semver::error::{ SemverError };
+import Semver::identifier::{ BuildMetadata, Prerelease, character_at };
+import Semver::version::{ Version, parse_labels, parse_number };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::slice::{ Slice };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::error::{ FormatError };
+
+/// How a `Comparator` relates the versions it accepts to its own.
+public type enum Op with [Eq, Clone, Debug] {
+    /// `=1.2.3`: that version. With fewer numbers written, every version
+    /// that begins with them: `=1.2` is `>=1.2.0, <1.3.0`.
+    Exact;
+    /// `>1.2.3`: above it. `>1.2` is `>=1.3.0`.
+    Greater;
+    /// `>=1.2.3`: it or above.
+    GreaterEq;
+    /// `<1.2.3`: below it. `<1.2` is `<1.2.0`.
+    Less;
+    /// `<=1.2.3`: it or below. `<=1.2` is `<1.3.0`.
+    LessEq;
+    /// `~1.2.3`: it or above, with the same major and minor: `<1.3.0`.
+    /// `~1` keeps only the major: `>=1.0.0, <2.0.0`.
+    Tilde;
+    /// `^1.2.3`, or `1.2.3` with no operator: it or above, up to the next
+    /// version that may break: `<2.0.0`. Below 1.0.0 the first number that
+    /// is not zero is the one that breaks: `^0.2.3` is `<0.3.0`, and
+    /// `^0.0.3` is `=0.0.3`.
+    Caret;
+    /// `1.*` or `1.2.x`: every version that begins with the numbers
+    /// written.
+    Wildcard;
+}
+
+/// Whether `byte` is a space or a tab.
+internal function is_space(byte: u8) -> boolean {
+    return byte == 32 || byte == 9;
+}
+
+/// The offset of the first byte at or after `index` in `bytes` that is not
+/// a space or a tab.
+internal function skip_spaces(bytes: &Slice<u8>, index: i64) -> i64 {
+    mut at: i64 = index;
+    while (at < bytes.length() && is_space(bytes[at])) {
+        at++;
+    }
+    return at;
+}
+
+/// Whether `byte` is a wildcard: `*`, `x` or `X`.
+internal function is_wildcard(byte: u8) -> boolean {
+    return byte == 42 || byte == 120 || byte == 88;
+}
+
+/// A version as a requirement writes it: up to three numbers, any of them
+/// left out or a wildcard, and a pre-release when all three are written.
+internal type struct Partial {
+    major: Option<u64>;
+    minor: Option<u64>;
+    patch: Option<u64>;
+    wildcard: boolean;
+    pre: Prerelease;
+    end: i64;
+}
+
+/// One number of a partial version at byte `start` of `text`: the number,
+/// or `None` for a wildcard, and the offset past it.
+internal function parse_component(text: Str, start: i64, part: Str) -> Result<(Option<u64>, i64), SemverError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    if (start < bytes.length() && is_wildcard(bytes[start])) {
+        return Result::Ok((Option::None, start + 1));
+    }
+    const number: (u64, i64) = parse_number(text, start, 0, part)?;
+    return Result::Ok((Option::Some(number.0), number.1));
+}
+
+/// Parse the partial version at byte `start` of `text`.
+internal function parse_partial(text: Str, start: i64) -> Result<Partial, SemverError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    const major: (Option<u64>, i64) = parse_component(text, start, "major version")?;
+    mut partial: Partial = Partial {
+        major: major.0,
+        minor: Option::None,
+        patch: Option::None,
+        wildcard: major.0.is_none(),
+        pre: Prerelease::empty(),
+        end: major.1
+    };
+    mut written: i64 = 1;
+    while (written < 3 && partial.end < bytes.length() && bytes[partial.end] == 46) {
+        const at: i64 = partial.end + 1;
+        const component: (Option<u64>, i64) = parse_component(text, at, written == 1 ? "minor version" : "patch version")?;
+        if (component.0.is_some() && partial.wildcard) {
+            return Result::Err(SemverError::InvalidWildcard(
+                String::from_str("a number cannot follow a wildcard"), at));
+        }
+        if (component.0.is_none()) {
+            partial.wildcard = true;
+        }
+        if (written == 1) {
+            partial.minor = component.0;
+        } else {
+            partial.patch = component.0;
+        }
+        partial.end = component.1;
+        written++;
+    }
+    if (partial.end < bytes.length() && (bytes[partial.end] == 45 || bytes[partial.end] == 43)) {
+        if (partial.patch.is_none()) {
+            return Result::Err(SemverError::UnexpectedCharacter(
+                character_at(text, partial.end), partial.end,
+                String::from_str("all three version numbers before a pre-release or build metadata")));
+        }
+        // Build metadata is accepted and ignored: it takes no part in
+        // matching.
+        const labels: (Prerelease, BuildMetadata, i64) = parse_labels(text, partial.end, 0)?;
+        partial.pre = labels.0.clone();
+        partial.end = labels.2;
+    }
+    return Result::Ok(partial);
+}
+
+/// One condition on a version, such as `>=1.2.0` or `^0.3`.
+///
+/// The numbers left out of a requirement (`^1.2`) are `None`. A
+/// comparator's pre-release only takes part when all three numbers are
+/// written.
+public type struct Comparator {
+    /// How the comparator relates versions to its own.
+    public op: Op;
+    /// The major version written.
+    public major: u64;
+    /// The minor version written, or `None` when left out or a wildcard.
+    public minor: Option<u64>;
+    /// The patch version written, or `None` when left out or a wildcard.
+    public patch: Option<u64>;
+    /// The pre-release written, empty for none.
+    public pre: Prerelease;
+
+    /// A comparator of `op` with every number of `version` and its
+    /// pre-release.
+    public static new(op: Op, version: &Version) -> Comparator {
+        return Comparator {
+            op: op,
+            major: version.major,
+            minor: Option::Some(version.minor),
+            patch: Option::Some(version.patch),
+            pre: version.pre.clone()
+        };
+    }
+
+    /// Whether `version` meets this comparator on its own, with no regard
+    /// to the rule that keeps pre-releases out (see `VersionReq.matches`).
+    public matches(&this, version: &Version) -> boolean {
+        return match (this.op) {
+            Op::Exact => { this.matches_exact(version) }
+            Op::Wildcard => { this.matches_exact(version) }
+            Op::Greater => { this.matches_greater(version) }
+            Op::GreaterEq => { this.matches_exact(version) || this.matches_greater(version) }
+            Op::Less => { this.matches_less(version) }
+            Op::LessEq => { this.matches_exact(version) || this.matches_less(version) }
+            Op::Tilde => { this.matches_tilde(version) }
+            Op::Caret => { this.matches_caret(version) }
+        };
+    }
+
+    /// Whether this comparator names a pre-release of the same
+    /// `MAJOR.MINOR.PATCH` as `version`: the one way to let a
+    /// pre-release in.
+    public allows_prerelease_of(&this, version: &Version) -> boolean {
+        if (this.pre.is_empty() || this.major != version.major) { return false; }
+        const same_minor: boolean = match (this.minor) {
+            Option::Some(minor) => { minor == version.minor }
+            Option::None => { false }
+        };
+        const same_patch: boolean = match (this.patch) {
+            Option::Some(patch) => { patch == version.patch }
+            Option::None => { false }
+        };
+        return same_minor && same_patch;
+    }
+
+    internal matches_exact(&this, version: &Version) -> boolean {
+        if (version.major != this.major) { return false; }
+        match (this.minor) {
+            Option::Some(minor) => { if (version.minor != minor) { return false; } }
+            Option::None => { return true; }
+        }
+        match (this.patch) {
+            Option::Some(patch) => { if (version.patch != patch) { return false; } }
+            Option::None => { return true; }
+        }
+        return version.pre == this.pre;
+    }
+
+    internal matches_greater(&this, version: &Version) -> boolean {
+        if (version.major != this.major) { return version.major > this.major; }
+        match (this.minor) {
+            Option::Some(minor) => { if (version.minor != minor) { return version.minor > minor; } }
+            Option::None => { return false; }
+        }
+        match (this.patch) {
+            Option::Some(patch) => { if (version.patch != patch) { return version.patch > patch; } }
+            Option::None => { return false; }
+        }
+        return version.pre > this.pre;
+    }
+
+    internal matches_less(&this, version: &Version) -> boolean {
+        if (version.major != this.major) { return version.major < this.major; }
+        match (this.minor) {
+            Option::Some(minor) => { if (version.minor != minor) { return version.minor < minor; } }
+            Option::None => { return false; }
+        }
+        match (this.patch) {
+            Option::Some(patch) => { if (version.patch != patch) { return version.patch < patch; } }
+            Option::None => { return false; }
+        }
+        return version.pre < this.pre;
+    }
+
+    internal matches_tilde(&this, version: &Version) -> boolean {
+        if (version.major != this.major) { return false; }
+        match (this.minor) {
+            Option::Some(minor) => { if (version.minor != minor) { return false; } }
+            Option::None => { return true; }
+        }
+        match (this.patch) {
+            Option::Some(patch) => { if (version.patch != patch) { return version.patch > patch; } }
+            Option::None => { return true; }
+        }
+        return version.pre >= this.pre;
+    }
+
+    internal matches_caret(&this, version: &Version) -> boolean {
+        if (version.major != this.major) { return false; }
+        const minor: u64 = match (this.minor) {
+            Option::Some(written) => { written }
+            Option::None => { return true; }
+        };
+        const patch: u64 = match (this.patch) {
+            Option::Some(written) => { written }
+            Option::None => {
+                if (this.major > 0) { return version.minor >= minor; }
+                return version.minor == minor;
+            }
+        };
+        if (this.major > 0) {
+            if (version.minor != minor) { return version.minor > minor; }
+            if (version.patch != patch) { return version.patch > patch; }
+        } else if (minor > 0) {
+            if (version.minor != minor) { return false; }
+            if (version.patch != patch) { return version.patch > patch; }
+        } else {
+            if (version.minor != minor || version.patch != patch) { return false; }
+        }
+        return version.pre >= this.pre;
+    }
+}
+
+implement trait Clone for struct Comparator {
+    clone(&this) -> Comparator {
+        return Comparator {
+            op: this.op.clone(),
+            major: this.major,
+            minor: this.minor,
+            patch: this.patch,
+            pre: this.pre.clone()
+        };
+    }
+}
+
+implement trait Eq for struct Comparator {
+    equals(&this, other: &Comparator) -> boolean {
+        return this.op == other.op
+            && this.major == other.major
+            && this.minor == other.minor
+            && this.patch == other.patch
+            && this.pre == other.pre;
+    }
+}
+
+implement trait Display for struct Comparator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        mut text: String = String::new();
+        text.append(match (this.op) {
+            Op::Exact => { "=" }
+            Op::Greater => { ">" }
+            Op::GreaterEq => { ">=" }
+            Op::Less => { "<" }
+            Op::LessEq => { "<=" }
+            Op::Tilde => { "~" }
+            Op::Caret => { "^" }
+            Op::Wildcard => { "" }
+        });
+        text.append(f"{this.major}");
+        match (this.minor) {
+            Option::Some(minor) => {
+                text.append(f".{minor}");
+                match (this.patch) {
+                    Option::Some(patch) => {
+                        text.append(f".{patch}");
+                        if (!this.pre.is_empty()) {
+                            text.push('-');
+                            text.append(this.pre.as_str());
+                        }
+                    }
+                    Option::None => {
+                        if (this.op == Op::Wildcard) { text.append(".*"); }
+                    }
+                }
+            }
+            Option::None => {
+                if (this.op == Op::Wildcard) { text.append(".*"); }
+            }
+        }
+        return f.write(text.as_str());
+    }
+}
+
+implement trait Debug for struct Comparator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"Comparator({this})");
+    }
+}
+
+/// Comparators that must all hold: one alternative of a `VersionReq`, such
+/// as `>=1.2, <1.5`. With none it accepts every version (`*`).
+public type struct ComparatorSet {
+    private items: Array<Comparator>;
+
+    /// The comparators, in the order written.
+    public comparators(&this) -> &Array<Comparator> {
+        return &this.items;
+    }
+
+    /// Whether `version` meets every comparator, a pre-release only when
+    /// one of them names a pre-release of the same `MAJOR.MINOR.PATCH`,
+    /// or always when `with_prereleases` is set.
+    public matches(&this, version: &Version, with_prereleases: boolean) -> boolean {
+        mut index: i64 = 0;
+        while (index < this.items.length()) {
+            if (!this.items[index].matches(version)) { return false; }
+            index++;
+        }
+        if (!version.is_prerelease() || with_prereleases) { return true; }
+        index = 0;
+        while (index < this.items.length()) {
+            if (this.items[index].allows_prerelease_of(version)) { return true; }
+            index++;
+        }
+        return false;
+    }
+}
+
+implement trait Clone for struct ComparatorSet {
+    clone(&this) -> ComparatorSet {
+        return ComparatorSet { items: this.items.clone() };
+    }
+}
+
+implement trait Eq for struct ComparatorSet {
+    equals(&this, other: &ComparatorSet) -> boolean {
+        if (this.items.length() != other.items.length()) { return false; }
+        mut index: i64 = 0;
+        while (index < this.items.length()) {
+            if (!(this.items[index] == other.items[index])) { return false; }
+            index++;
+        }
+        return true;
+    }
+}
+
+implement trait Display for struct ComparatorSet {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        if (this.items.is_empty()) {
+            return f.write("*");
+        }
+        mut text: String = String::new();
+        mut index: i64 = 0;
+        while (index < this.items.length()) {
+            if (index > 0) { text.append(", "); }
+            text.append(f"{this.items[index]}");
+            index++;
+        }
+        return f.write(text.as_str());
+    }
+}
+
+implement trait Debug for struct ComparatorSet {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"ComparatorSet({this})");
+    }
+}
+
+/// A version requirement: the versions a dependency accepts, such as
+/// `^1.2`, `>=1.2.0, <1.5.0` or `1.x || >=2.3.1 <3`.
+///
+/// The forms it accepts:
+///
+/// - `1.2.3`, `^1.2.3`: compatible updates, `>=1.2.3, <2.0.0` (see
+///   `Op::Caret` for versions below 1.0.0).
+/// - `~1.2.3`: patch updates, `>=1.2.3, <1.3.0`.
+/// - `=1.2.3`, `>1.2.3`, `>=1.2.3`, `<1.2.3`, `<=1.2.3`: the comparisons.
+/// - `*`, `1.*`, `1.2.x`: wildcards (`*`, `x` or `X`).
+/// - `1.2`, `^1`, `<=1.2`: any form with numbers left out, which stand
+///   for any value.
+/// - `1.2.3 - 2.0`: a range, `>=1.2.3, <=2.0`.
+/// - Comparators separated by commas or spaces, which must all hold:
+///   `>=1.2, <1.5` or `>=1.2 <1.5`.
+/// - Alternatives separated by `||`, of which any one must hold.
+///
+/// Build metadata in a requirement is accepted and ignored.
+///
+/// A pre-release version is accepted only by an alternative that names a
+/// pre-release of the same `MAJOR.MINOR.PATCH`: `>=1.0.0-beta.2` accepts
+/// `1.0.0-rc.1` but not `1.1.0-alpha`, and `^1.0` accepts neither. Use
+/// `matches_including_prereleases` to treat pre-releases like any other
+/// version.
+public type struct VersionReq {
+    private sets: Array<ComparatorSet>;
+
+    /// The requirement every release meets: `*`.
+    public static any() -> VersionReq {
+        mut sets: Array<ComparatorSet> = Array::new();
+        sets.push(ComparatorSet { items: Array::new() });
+        return VersionReq { sets: sets };
+    }
+
+    /// The requirement only `version` meets (whatever its build metadata):
+    /// `=version`.
+    public static exact(version: &Version) -> VersionReq {
+        mut items: Array<Comparator> = Array::new();
+        items.push(Comparator::new(Op::Exact, version));
+        mut sets: Array<ComparatorSet> = Array::new();
+        sets.push(ComparatorSet { items: items });
+        return VersionReq { sets: sets };
+    }
+
+    /// Parse `text` as a version requirement, in any of the forms listed
+    /// above. Spaces and tabs around it and between its parts are allowed.
+    public static parse(text: Str) -> Result<VersionReq, SemverError> {
+        const bytes: &Slice<u8> = text.as_bytes();
+        mut index: i64 = skip_spaces(bytes, 0);
+        if (index == bytes.length()) {
+            return Result::Err(SemverError::Empty(String::from_str("requirement")));
+        }
+        mut sets: Array<ComparatorSet> = Array::new();
+        loop {
+            const parsed: (ComparatorSet, i64) = VersionReq::parse_set(text, index)?;
+            sets.push(parsed.0.clone());
+            index = parsed.1;
+            if (index == bytes.length()) {
+                return Result::Ok(VersionReq { sets: sets });
+            }
+            // `parse_set` stops only at the end or at a `|`.
+            if (index + 1 >= bytes.length() || bytes[index + 1] != 124) {
+                return Result::Err(SemverError::UnexpectedCharacter(
+                    '|', index, String::from_str("'||' between alternatives")));
+            }
+            index = skip_spaces(bytes, index + 2);
+        }
+    }
+
+    /// Parse one alternative starting at byte `start` of `text`: its
+    /// comparators, and the offset of the end of the text or of the `|`
+    /// that ends it.
+    internal static parse_set(text: Str, start: i64) -> Result<(ComparatorSet, i64), SemverError> {
+        const bytes: &Slice<u8> = text.as_bytes();
+        mut items: Array<Comparator> = Array::new();
+        mut index: i64 = start;
+        loop {
+            if (index == bytes.length()) {
+                return Result::Err(SemverError::UnexpectedEnd(String::from_str("a version requirement")));
+            }
+            const op: (Option<Op>, i64) = VersionReq::parse_op(bytes, index);
+            index = skip_spaces(bytes, op.1);
+            const lower: Partial = parse_partial(text, index)?;
+            index = lower.end;
+            mut ranged: boolean = false;
+            if (op.0.is_none()) {
+                // `A - B`: a hyphen with a space on each side.
+                const hyphen: i64 = skip_spaces(bytes, index);
+                if (hyphen > index && hyphen + 1 < bytes.length() && bytes[hyphen] == 45 && is_space(bytes[hyphen + 1])) {
+                    const upper_start: i64 = skip_spaces(bytes, hyphen + 1);
+                    if (upper_start == bytes.length()) {
+                        return Result::Err(SemverError::UnexpectedEnd(String::from_str("the upper end of the range")));
+                    }
+                    const upper: Partial = parse_partial(text, upper_start)?;
+                    VersionReq::push_comparator(&items, Op::GreaterEq, &lower, start)?;
+                    VersionReq::push_comparator(&items, Op::LessEq, &upper, start)?;
+                    index = upper.end;
+                    ranged = true;
+                }
+            }
+            if (!ranged) {
+                mut chosen: Op = Op::Caret;
+                match (op.0) {
+                    Option::Some(written) => { chosen = written; }
+                    Option::None => {
+                        if (lower.wildcard) { chosen = Op::Wildcard; }
+                    }
+                }
+                VersionReq::push_comparator(&items, chosen, &lower, index)?;
+            }
+            if (index < bytes.length() && !is_space(bytes[index]) && bytes[index] != 44 && bytes[index] != 124) {
+                return Result::Err(SemverError::UnexpectedCharacter(
+                    character_at(text, index), index,
+                    String::from_str("a space, ',' or '||' after a comparator")));
+            }
+            index = skip_spaces(bytes, index);
+            if (index == bytes.length() || bytes[index] == 124) {
+                return Result::Ok((ComparatorSet { items: items }, index));
+            }
+            if (bytes[index] == 44) {
+                index = skip_spaces(bytes, index + 1);
+                if (index < bytes.length() && (bytes[index] == 124 || bytes[index] == 44)) {
+                    return Result::Err(SemverError::UnexpectedCharacter(
+                        character_at(text, index), index, String::from_str("a version requirement after ','")));
+                }
+            }
+        }
+    }
+
+    /// The operator at byte `index` of `bytes`, if one is written there,
+    /// and the offset past it.
+    internal static parse_op(bytes: &Slice<u8>, index: i64) -> (Option<Op>, i64) {
+        if (index >= bytes.length()) { return (Option::None, index); }
+        const first: u8 = bytes[index];
+        const equals_next: boolean = index + 1 < bytes.length() && bytes[index + 1] == 61;
+        if (first == 62) {
+            return equals_next ? (Option::Some(Op::GreaterEq), index + 2) : (Option::Some(Op::Greater), index + 1);
+        }
+        if (first == 60) {
+            return equals_next ? (Option::Some(Op::LessEq), index + 2) : (Option::Some(Op::Less), index + 1);
+        }
+        if (first == 61) { return (Option::Some(Op::Exact), index + 1); }
+        if (first == 94) { return (Option::Some(Op::Caret), index + 1); }
+        if (first == 126) { return (Option::Some(Op::Tilde), index + 1); }
+        return (Option::None, index);
+    }
+
+    /// Add the comparator of `op` and `partial` to `items`: none for a
+    /// bare wildcard (`*`, `>=*`), which every version meets.
+    internal static push_comparator(items: mut &Array<Comparator>, op: Op, partial: &Partial, position: i64) -> Result<(), SemverError> {
+        match (partial.major) {
+            Option::Some(major) => {
+                items.push(Comparator {
+                    op: op,
+                    major: major,
+                    minor: partial.minor,
+                    patch: partial.patch,
+                    pre: partial.pre.clone()
+                });
+                return Result::Ok(());
+            }
+            Option::None => {
+                if (op == Op::Greater || op == Op::Less) {
+                    return Result::Err(SemverError::InvalidWildcard(
+                        String::from_str("'>*' and '<*' match no version"), position));
+                }
+                return Result::Ok(());
+            }
+        }
+    }
+
+    /// The alternatives, in the order written: a version meets the
+    /// requirement when it meets any one of them.
+    public alternatives(&this) -> &Array<ComparatorSet> {
+        return &this.sets;
+    }
+
+    /// Whether every release meets this requirement: it has an alternative
+    /// with no comparators, such as `*`.
+    public is_any(&this) -> boolean {
+        mut index: i64 = 0;
+        while (index < this.sets.length()) {
+            if (this.sets[index].items.is_empty()) { return true; }
+            index++;
+        }
+        return false;
+    }
+
+    /// Whether `version` meets this requirement. A pre-release meets it
+    /// only through an alternative that names a pre-release of the same
+    /// `MAJOR.MINOR.PATCH`.
+    public matches(&this, version: &Version) -> boolean {
+        return this.matches_with(version, false);
+    }
+
+    /// Whether `version` meets this requirement, with a pre-release
+    /// treated like any other version, by where it orders: `<2.0.0`
+    /// accepts `2.0.0-rc.1`, and `^1.2.0` does not accept `1.2.0-rc.1`.
+    /// A number left out stands for every version that begins with the
+    /// numbers written, pre-releases included: `^1.2` and `1.2.x` accept
+    /// `1.2.0-rc.1`.
+    public matches_including_prereleases(&this, version: &Version) -> boolean {
+        return this.matches_with(version, true);
+    }
+
+    internal matches_with(&this, version: &Version, with_prereleases: boolean) -> boolean {
+        mut index: i64 = 0;
+        while (index < this.sets.length()) {
+            if (this.sets[index].matches(version, with_prereleases)) { return true; }
+            index++;
+        }
+        return false;
+    }
+
+    /// The index in `candidates` of the highest version that meets this
+    /// requirement, or `None` when none does. Of versions that differ only
+    /// in build metadata, the one that sorts last wins; of equal ones, the
+    /// first.
+    public best_match_index(&this, candidates: &Slice<Version>) -> Option<i64> {
+        return this.extreme_match_index(candidates, true);
+    }
+
+    /// The highest version in `candidates` that meets this requirement, or
+    /// `None` when none does.
+    public best_match(&this, candidates: &Slice<Version>) -> Option<Version> {
+        return match (this.best_match_index(candidates)) {
+            Option::Some(index) => { Option::Some(candidates[index].clone()) }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// The index in `candidates` of the lowest version that meets this
+    /// requirement, or `None` when none does: for resolving to the oldest
+    /// version a requirement allows.
+    public lowest_match_index(&this, candidates: &Slice<Version>) -> Option<i64> {
+        return this.extreme_match_index(candidates, false);
+    }
+
+    /// The lowest version in `candidates` that meets this requirement, or
+    /// `None` when none does.
+    public lowest_match(&this, candidates: &Slice<Version>) -> Option<Version> {
+        return match (this.lowest_match_index(candidates)) {
+            Option::Some(index) => { Option::Some(candidates[index].clone()) }
+            Option::None => { Option::None }
+        };
+    }
+
+    internal extreme_match_index(&this, candidates: &Slice<Version>, highest: boolean) -> Option<i64> {
+        mut found: Option<i64> = Option::None;
+        mut index: i64 = 0;
+        while (index < candidates.length()) {
+            if (this.matches(&candidates[index])) {
+                match (found) {
+                    Option::Some(best) => {
+                        const better: boolean = highest
+                            ? candidates[index] > candidates[best]
+                            : candidates[index] < candidates[best];
+                        if (better) { found = Option::Some(index); }
+                    }
+                    Option::None => { found = Option::Some(index); }
+                }
+            }
+            index++;
+        }
+        return found;
+    }
+}
+
+implement trait Clone for struct VersionReq {
+    clone(&this) -> VersionReq {
+        return VersionReq { sets: this.sets.clone() };
+    }
+}
+
+implement trait Eq for struct VersionReq {
+    equals(&this, other: &VersionReq) -> boolean {
+        if (this.sets.length() != other.sets.length()) { return false; }
+        mut index: i64 = 0;
+        while (index < this.sets.length()) {
+            if (!(this.sets[index] == other.sets[index])) { return false; }
+            index++;
+        }
+        return true;
+    }
+}
+
+implement trait Display for struct VersionReq {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        mut text: String = String::new();
+        mut index: i64 = 0;
+        while (index < this.sets.length()) {
+            if (index > 0) { text.append(" || "); }
+            text.append(f"{this.sets[index]}");
+            index++;
+        }
+        return f.write(text.as_str());
+    }
+}
+
+implement trait Debug for struct VersionReq {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"VersionReq({this})");
+    }
+}

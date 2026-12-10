@@ -1,0 +1,35 @@
+///! `cryo-semver`: semantic versions and version requirements, for Cryo.
+///!
+///! A `Version` is parsed from SemVer 2.0.0 text (`1.4.0-rc.2+build.7`),
+///! printed back, ordered by precedence, and bumped. A `VersionReq` is a
+///! requirement such as `^1.2`, `>=1.2, <1.5` or `1.x || >=2.3.1 <3`: it
+///! says whether a version meets it, and picks the best of a list of
+///! versions. Every failure is a `SemverError`.
+///!
+///! ```cryo
+///! import Semver::{ SemverError, Version, VersionReq };
+///! import std::collections::array::{ Array };
+///! import std::collections::str::{ Str };
+///!
+///! // The newest published version that `wanted` accepts.
+///! function resolve(wanted: Str, published: &Array<Version>) -> Result<Option<Version>, SemverError> {
+///!     return Result::Ok(VersionReq::parse(wanted)?.best_match(published.as_slice()));
+///! }
+///! ```
+///!
+///! The library is written in Cryo alone: there is nothing to link and
+///! nothing to install.
+
+namespace Semver;
+
+module {
+    error;
+    identifier;
+    requirement;
+    version;
+}
+
+export Semver::error::{ SemverError };
+export Semver::identifier::{ BuildMetadata, Prerelease };
+export Semver::requirement::{ Comparator, ComparatorSet, Op, VersionReq };
+export Semver::version::{ Version };

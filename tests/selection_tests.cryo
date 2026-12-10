@@ -1,0 +1,189 @@
+![config(testing)]
+namespace selection_tests;
+
+// Choosing a version from a list, and bumping versions.
+
+import Semver::{ SemverError, Version, VersionReq };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Display };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `result`'s value, or a test failure saying its error.
+function check<T>(result: Result<T, SemverError>) -> Result<T, TestError> {
+    return match (result) {
+        Result::Ok(value) => { Result::Ok(value) }
+        Result::Err(error) => { Result::Err(TestError::failed(String::from(error).as_str())) }
+    };
+}
+
+/// A failure unless `value` prints as `expected`.
+function expect_text<T>(value: &T, expected: Str) -> Result<(), TestError>
+where T: Display {
+    const written: String = f"{value}";
+    if (written.as_str() == expected) {
+        return Result::Ok(());
+    }
+    return Result::Err(TestError::failed(f"expected {expected}, found {written}".as_str()));
+}
+
+/// The versions in `text`, split at spaces.
+function versions(text: Str) -> Result<Array<Version>, TestError> {
+    mut out: Array<Version> = Array::new();
+    for (word in text.split_nonempty(" ")) {
+        out.push(check(Version::parse(word))?);
+    }
+    return Result::Ok(out);
+}
+
+/// The version `requirement` picks from `published` as the best match,
+/// printed, or `none`.
+function best(requirement: Str, published: Str) -> Result<String, TestError> {
+    const parsed: VersionReq = check(VersionReq::parse(requirement))?;
+    const list: Array<Version> = versions(published)?;
+    return match (parsed.best_match(list.as_slice())) {
+        Option::Some(version) => { Result::Ok(String::from(version)) }
+        Option::None => { Result::Ok(String::from_str("none")) }
+    };
+}
+
+/// The version `requirement` picks from `published` as the lowest match,
+/// printed, or `none`.
+function lowest(requirement: Str, published: Str) -> Result<String, TestError> {
+    const parsed: VersionReq = check(VersionReq::parse(requirement))?;
+    const list: Array<Version> = versions(published)?;
+    return match (parsed.lowest_match(list.as_slice())) {
+        Option::Some(version) => { Result::Ok(String::from(version)) }
+        Option::None => { Result::Ok(String::from_str("none")) }
+    };
+}
+
+/// A failure unless bumping `from` with `how` gives `expected`.
+function expect_bump(from: Str, how: Str, expected: Str) -> Result<(), TestError> {
+    const version: Version = check(Version::parse(from))?;
+    mut bumped: Result<Version, SemverError> = Result::Err(SemverError::InvalidBump(String::from_str("unknown")));
+    if (how == "major") {
+        bumped = version.bump_major();
+    } else if (how == "minor") {
+        bumped = version.bump_minor();
+    } else if (how == "patch") {
+        bumped = version.bump_patch();
+    } else {
+        bumped = version.bump_prerelease(how);
+    }
+    const next: Version = check(bumped)?;
+    expect_text(&next, expected)?;
+    return expect_true(next > version, f"{next} orders above {version}".as_str());
+}
+
+const PUBLISHED: string = "0.9.0 1.0.0 1.0.1 1.2.0 1.2.3 1.3.0-rc.1 1.10.0 2.0.0-alpha.1 2.0.0-beta.1 2.0.0 2.1.0 3.0.0-rc.1";
+
+![test]
+function best_match_is_the_highest_accepted() -> Result<(), TestError> {
+    const published: Str = Str::new(PUBLISHED);
+    expect_text(&best("^1", published)?, "1.10.0")?;
+    expect_text(&best("~1.2", published)?, "1.2.3")?;
+    expect_text(&best("^1.3", published)?, "1.10.0")?;
+    expect_text(&best("1.0", published)?, "1.10.0")?;
+    expect_text(&best("*", published)?, "2.1.0")?;
+    expect_text(&best("<2", published)?, "1.10.0")?;
+    expect_text(&best(">=2.0.0-alpha.1, <2.0.0", published)?, "2.0.0-beta.1")?;
+    expect_text(&best("^2.0.0-alpha.1", published)?, "2.1.0")?;
+    expect_text(&best("=2.0.0-alpha.1", published)?, "2.0.0-alpha.1")?;
+    expect_text(&best("^3", published)?, "none")?;
+    expect_text(&best(">=3.0.0-rc.1", published)?, "3.0.0-rc.1")?;
+    expect_text(&best("^0.9 || ~1.0", published)?, "1.0.1")?;
+    return expect_text(&best("^1", "")?, "none");
+}
+
+![test]
+function lowest_match_is_the_lowest_accepted() -> Result<(), TestError> {
+    const published: Str = Str::new(PUBLISHED);
+    expect_text(&lowest("^1", published)?, "1.0.0")?;
+    expect_text(&lowest("^1.1", published)?, "1.2.0")?;
+    expect_text(&lowest(">1.2.3", published)?, "1.10.0")?;
+    expect_text(&lowest(">=2.0.0-alpha.1", published)?, "2.0.0-alpha.1")?;
+    return expect_text(&lowest("^4", published)?, "none");
+}
+
+![test]
+function order_of_the_list_does_not_matter() -> Result<(), TestError> {
+    expect_text(&best("^1", "1.10.0 1.2.0 1.9.0")?, "1.10.0")?;
+    expect_text(&best("^1", "1.2.0 1.9.0 1.10.0")?, "1.10.0")?;
+    return expect_text(&lowest("^1", "1.10.0 1.9.0 1.2.0")?, "1.2.0");
+}
+
+![test]
+function picks_by_index() -> Result<(), TestError> {
+    const list: Array<Version> = versions("1.0.0 1.5.0 1.5.0+b 1.5.0+a 1.4.0 1.5.0")?;
+    const requirement: VersionReq = check(VersionReq::parse("^1"))?;
+    // Build metadata breaks the tie between 1.5.0s, and the first of equal
+    // versions wins.
+    expect_equal(requirement.best_match_index(list.as_slice()).unwrap(), 2)?;
+    expect_equal(requirement.lowest_match_index(list.as_slice()).unwrap(), 0)?;
+    const none: VersionReq = check(VersionReq::parse("^2"))?;
+    expect_true(none.best_match_index(list.as_slice()).is_none(), "no match")?;
+    const plain: Array<Version> = versions("1.5.0 1.5.0")?;
+    return expect_equal(requirement.best_match_index(plain.as_slice()).unwrap(), 0);
+}
+
+![test]
+function bumps_releases() -> Result<(), TestError> {
+    expect_bump("1.4.2", "major", "2.0.0")?;
+    expect_bump("1.4.2", "minor", "1.5.0")?;
+    expect_bump("1.4.2", "patch", "1.4.3")?;
+    expect_bump("0.0.0", "patch", "0.0.1")?;
+    expect_bump("1.4.2+build.7", "patch", "1.4.3")?;
+    return expect_bump("1.4.2+build.7", "major", "2.0.0");
+}
+
+![test]
+function bumps_prereleases_to_their_release() -> Result<(), TestError> {
+    expect_bump("2.0.0-rc.1", "major", "2.0.0")?;
+    expect_bump("1.4.2-rc.1", "major", "2.0.0")?;
+    expect_bump("1.5.0-rc.1", "minor", "1.5.0")?;
+    expect_bump("1.4.2-rc.1", "minor", "1.5.0")?;
+    expect_bump("1.4.2-rc.1", "patch", "1.4.2")?;
+    return expect_bump("1.4.2-rc.1+build", "patch", "1.4.2");
+}
+
+![test]
+function bumps_prerelease_numbers() -> Result<(), TestError> {
+    expect_bump("1.4.2", "rc", "1.4.3-rc.0")?;
+    expect_bump("1.4.2", "", "1.4.3-0")?;
+    expect_bump("1.4.3-rc.0", "rc", "1.4.3-rc.1")?;
+    expect_bump("1.4.3-rc.9", "rc", "1.4.3-rc.10")?;
+    expect_bump("1.4.3-rc.99999999999999999999", "rc", "1.4.3-rc.100000000000000000000")?;
+    expect_bump("1.4.3-rc", "rc", "1.4.3-rc.0")?;
+    expect_bump("1.4.3-beta.2", "rc", "1.4.3-rc.0")?;
+    expect_bump("1.4.3-beta.2", "", "1.4.3-beta.3")?;
+    expect_bump("1.4.3-beta", "", "1.4.3-beta.0")?;
+    expect_bump("1.4.3-7", "", "1.4.3-8")?;
+    expect_bump("1.4.3-pre.1.dev", "", "1.4.3-pre.1.dev.0")?;
+    expect_bump("1.4.3-alpha.1", "alpha.beta", "1.4.3-alpha.beta.0")?;
+    return expect_bump("1.4.3-rc.1+build", "rc", "1.4.3-rc.2");
+}
+
+![test]
+function refuses_bumps_that_go_backwards_or_overflow() -> Result<(), TestError> {
+    const beta: Version = check(Version::parse("1.4.3-beta.2"))?;
+    expect_true(beta.bump_prerelease("alpha").is_err(), "alpha after beta")?;
+    expect_true(check(Version::parse("1.4.3-beta.rc.1"))?.bump_prerelease("beta").is_err(), "beta.0 below beta.rc.1")?;
+    expect_true(beta.bump_prerelease("rc.01").is_err(), "an invalid label")?;
+    expect_true(beta.bump_prerelease("beta.").is_err(), "an empty identifier")?;
+    const top: Version = check(Version::parse("18446744073709551615.18446744073709551615.18446744073709551615"))?;
+    expect_true(top.bump_major().is_err(), "major at its largest")?;
+    expect_true(top.bump_minor().is_err(), "minor at its largest")?;
+    expect_true(top.bump_patch().is_err(), "patch at its largest")?;
+    expect_true(top.bump_prerelease("rc").is_err(), "patch at its largest")?;
+    const error: SemverError = match (top.bump_major()) {
+        Result::Ok(_) => { return Result::Err(TestError::failed("bumped")); }
+        Result::Err(error) => { error }
+    };
+    expect_false(error.is_parse_error(), "not a parse error")?;
+    expect_text(&error, "cannot bump the version: the major version is at its largest")?;
+    // The other numbers are not at their largest.
+    return expect_bump("1.18446744073709551615.18446744073709551615", "major", "2.0.0");
+}
