@@ -10,3 +10,11 @@ version = "0.1.0"
 [compiler]
 
 [dependencies]
+
+[package]
+description = "Semantic versions and version requirements for Cryo."
+keywords = ["semver", "version"]
+categories = ["parsing", "development-tools"]
+license = "MIT"
+repository = "https://github.com/jakelequire/cryo-semver"
+cryo = ">=1.0.0"

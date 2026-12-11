@@ -1,6 +1,6 @@
 # cryo-semver
 
-Semantic versions and version requirements for Cryo, in Cryo alone.
+Semantic versions and version requirements for Cryo.
 
 - **SemVer 2.0.0, strictly.** `Version::parse` accepts exactly the
   versions the specification allows, with pre-releases (`1.0.0-rc.1`) and
